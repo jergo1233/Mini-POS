@@ -69,13 +69,16 @@ import {
 
 interface SettingsViewProps {
   settings: Settings;
-  onRefresh: () => void;
+  activeStoreId?: string;
+  onRefresh: (overrideStoreId?: string) => void | Promise<void>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  activeStoreId: activeStoreIdProp,
   onRefresh,
 }) => {
+  const resolvedStoreId = activeStoreIdProp || settings.storeId || 'store-main';
   const [storeName, setStoreName] = useState(settings.storeName);
   const [ownerName, setOwnerName] = useState(settings.ownerName || '');
   const [storeAddress, setStoreAddress] = useState(settings.storeAddress);
@@ -263,12 +266,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Load current DB stats and last backup date for active store account
   const loadStats = async () => {
-    const activeStoreId = settings.storeId || 'store-main';
     try {
       const [prods, cats, txs, custs] = await Promise.all([
-        getAllProducts(activeStoreId),
+        getAllProducts(resolvedStoreId),
         getAllCategories(),
-        getAllTransactions(activeStoreId),
+        getAllTransactions(resolvedStoreId),
         getAllCustomers()
       ]);
       setDbStats({
@@ -293,7 +295,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     loadStats();
-  }, [settings.storeId]);
+  }, [resolvedStoreId]);
 
   useEffect(() => {
     const handleBeforeInstall = (e: Event) => {
@@ -542,14 +544,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const activeStoreId = settings.storeId || 'store-main';
     setImportFileName(file.name);
     setImportError(null);
     setImportSuccess(null);
     setImporting(true);
 
     try {
-      const inspection = await inspectZipFile(file, activeStoreId);
+      const inspection = await inspectZipFile(file, resolvedStoreId);
       if (!inspection.valid) {
         setPendingZipInspection(null);
         setImportError(inspection.error || 'Invalid backup file structure.');
@@ -583,25 +584,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
-    const activeStoreId = settings.storeId || 'store-main';
     try {
       setImporting(true);
       setImportError(null);
 
       let result;
       if (pendingZipInspection.exportType === 'full_backup' || pendingZipInspection.exportType === 'legacy_json') {
-        result = await executeFullRestore(pendingZipInspection, true, activeStoreId);
+        result = await executeFullRestore(pendingZipInspection, true, resolvedStoreId);
       } else if (pendingZipInspection.exportType === 'products_transfer') {
-        result = await executeProductsOnlyImport(pendingZipInspection, activeStoreId);
+        result = await executeProductsOnlyImport(pendingZipInspection, resolvedStoreId);
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
-        result = await executeSalesTransferImport(pendingZipInspection, activeStoreId);
+        result = await executeSalesTransferImport(pendingZipInspection, resolvedStoreId);
       } else {
         throw new Error('Unsupported export type.');
       }
 
       if (result.success) {
         await loadStats();
-        onRefresh();
+        await onRefresh(resolvedStoreId);
+        window.dispatchEvent(
+          new CustomEvent('pos-data-imported', {
+            detail: { storeId: resolvedStoreId, summary: result.summary },
+          })
+        );
         setImportSuccess({
           message: result.message,
           summary: {
@@ -1704,8 +1709,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <p>• Merges sales records without duplicating existing transactions.</p>
                   ) : (
                     <>
-                      <p>• <strong>FULL REPLACE:</strong> Replaces all current business data with this backup.</p>
-                      <p>• All imported records are transferred to your <strong>active store account</strong> so they appear in every sidebar menu.</p>
+                      <p>• <strong>FULL REPLACE (ACTIVE STORE ONLY):</strong> Replaces only this active store account&apos;s data with this backup.</p>
+                      <p>• Other branches/store accounts, products, and records are safely preserved.</p>
                       <p>• Your local Admin PIN, recovery keys, and active login session will be preserved.</p>
                     </>
                   )}

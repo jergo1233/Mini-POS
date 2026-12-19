@@ -1,5 +1,5 @@
 // Mini Universal POS Service Worker
-const CACHE_NAME = 'minipos-cache-v1';
+const CACHE_NAME = 'minipos-cache-v2';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -46,6 +46,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for HTML navigations so users always get fresh app builds when online
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       if (cachedResponse) {
@@ -68,10 +84,7 @@ self.addEventListener('fetch', (event) => {
         });
         return networkResponse;
       }).catch(() => {
-        // Offline fallback for navigation requests
-        if (event.request.mode === 'navigate') {
-          return caches.match('/index.html');
-        }
+        return new Response('', { status: 503, statusText: 'Offline' });
       });
     })
   );

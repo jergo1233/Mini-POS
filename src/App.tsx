@@ -49,7 +49,9 @@ export default function App() {
 
   // Authentication & Session State (Persisted in IndexedDB)
   const [currentSession, setCurrentSession] = useState<AuthSession | null>(null);
+  const [sessionReady, setSessionReady] = useState<boolean>(false);
   const [isLocked, setIsLocked] = useState<boolean>(false);
+  const [dataVersion, setDataVersion] = useState<number>(0);
 
   // Initialize session & lock state from IndexedDB on startup
   useEffect(() => {
@@ -61,6 +63,8 @@ export default function App() {
         if (savedLock) setIsLocked(true);
       } catch (e) {
         console.debug('Failed loading session from IndexedDB:', e);
+      } finally {
+        setSessionReady(true);
       }
     };
     initSession();
@@ -86,9 +90,9 @@ export default function App() {
   const [resetRequests, setResetRequests] = useState<CashierResetRequest[]>([]);
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (overrideStoreId?: string) => {
     try {
-      const activeStoreId = currentSession?.storeId || 'store-main';
+      const activeStoreId = overrideStoreId || currentSession?.storeId || 'store-main';
       await seedInitialData();
       const [prods, cats, txs, custs, sets, cashList, reqList] = await Promise.all([
         getAllProducts(activeStoreId),
@@ -107,6 +111,7 @@ export default function App() {
       setSettings(sets || DEFAULT_SETTINGS);
       setCashiers(cashList);
       setResetRequests(reqList);
+      setDataVersion((v) => v + 1);
     } catch (err) {
       console.error('Failed to load POS data:', err);
     } finally {
@@ -115,8 +120,11 @@ export default function App() {
   }, [currentSession?.storeId]);
 
   useEffect(() => {
+    if (!sessionReady) return;
     loadData();
+  }, [sessionReady, loadData]);
 
+  useEffect(() => {
     // Listen for cross-component navigation events
     const handleNavigate = (e: any) => {
       if (e.detail) {
@@ -124,6 +132,13 @@ export default function App() {
       }
     };
     window.addEventListener('pos-navigate', handleNavigate);
+
+    // Direct refresh when BackupTransferView or SettingsView finishes importing a ZIP/JSON file
+    const handleDataImported = async (e: any) => {
+      const targetStoreId = e?.detail?.storeId;
+      await loadData(targetStoreId);
+    };
+    window.addEventListener('pos-data-imported', handleDataImported);
 
     // Listen for store switching events
     const handleSwitchStore = async (e: any) => {
@@ -147,6 +162,7 @@ export default function App() {
     }
     return () => {
       window.removeEventListener('pos-navigate', handleNavigate);
+      window.removeEventListener('pos-data-imported', handleDataImported);
       window.removeEventListener('pos-switch-store', handleSwitchStore);
     };
   }, [loadData]);
@@ -278,12 +294,17 @@ export default function App() {
 
       {/* Desktop Sidebar */}
       <Sidebar
+        key={`sidebar-${currentSession.storeId}-${dataVersion}`}
         currentTab={currentTab}
         onSelectTab={(tab) => setCurrentTab(tab)}
-        storeName={settings.storeName}
-        ownerName={settings.ownerName}
+        storeName={settings.storeName || currentSession.storeName}
+        ownerName={settings.ownerName || currentSession.name}
         userRole={currentSession.role}
         userName={currentSession.name}
+        productsCount={products.length}
+        salesCount={transactions.length}
+        customersCount={customers.length}
+        cashiersCount={cashiers.length}
         pendingResetRequestsCount={pendingResetRequests.length}
         onLock={handleManualLock}
         onLogout={handleLogout}
@@ -411,6 +432,7 @@ export default function App() {
           {currentTab === 'settings' && (
             <SettingsView
               settings={settings}
+              activeStoreId={currentSession.storeId}
               onRefresh={loadData}
             />
           )}
@@ -418,6 +440,7 @@ export default function App() {
           {currentTab === 'backup' && (
             <BackupTransferView
               settings={settings}
+              activeStoreId={currentSession.storeId}
               onRefresh={loadData}
               userRole={currentSession.role}
             />

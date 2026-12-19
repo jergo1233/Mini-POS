@@ -44,15 +44,18 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface BackupTransferViewProps {
   settings: Settings;
-  onRefresh: () => void;
+  activeStoreId?: string;
+  onRefresh: (overrideStoreId?: string) => void | Promise<void>;
   userRole: 'admin' | 'cashier';
 }
 
 export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
   settings,
+  activeStoreId: activeStoreIdProp,
   onRefresh,
   userRole,
 }) => {
+  const resolvedStoreId = activeStoreIdProp || settings.storeId || 'store-main';
   const [dbStats, setDbStats] = useState({
     products: 0,
     categories: 0,
@@ -95,12 +98,11 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
   const { isInstallable, install, isInstalled } = usePWAInstall();
 
   const loadStats = async () => {
-    const activeStoreId = settings.storeId || 'store-main';
     try {
       const [prods, cats, txs, custs] = await Promise.all([
-        getAllProducts(activeStoreId),
+        getAllProducts(resolvedStoreId),
         getAllCategories(),
-        getAllTransactions(activeStoreId),
+        getAllTransactions(resolvedStoreId),
         getAllCustomers(),
       ]);
       setDbStats({
@@ -125,7 +127,7 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
 
   useEffect(() => {
     loadStats();
-  }, [settings.storeId]);
+  }, [resolvedStoreId]);
 
   const handleExportFullZip = async () => {
     try {
@@ -176,14 +178,13 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const activeStoreId = settings.storeId || 'store-main';
     setImportFileName(file.name);
     setImportError(null);
     setImportSuccess(null);
     setImporting(true);
 
     try {
-      const inspection = await inspectZipFile(file, activeStoreId);
+      const inspection = await inspectZipFile(file, resolvedStoreId);
       if (!inspection.valid) {
         setPendingZipInspection(null);
         setImportError(inspection.error || 'Invalid backup file structure.');
@@ -215,25 +216,29 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
       return;
     }
 
-    const activeStoreId = settings.storeId || 'store-main';
     try {
       setImporting(true);
       setImportError(null);
 
       let result;
       if (pendingZipInspection.exportType === 'full_backup' || (pendingZipInspection.exportType as any) === 'legacy_json') {
-        result = await executeFullRestore(pendingZipInspection, true, activeStoreId);
+        result = await executeFullRestore(pendingZipInspection, true, resolvedStoreId);
       } else if (pendingZipInspection.exportType === 'products_transfer') {
-        result = await executeProductsOnlyImport(pendingZipInspection, activeStoreId);
+        result = await executeProductsOnlyImport(pendingZipInspection, resolvedStoreId);
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
-        result = await executeSalesTransferImport(pendingZipInspection, activeStoreId);
+        result = await executeSalesTransferImport(pendingZipInspection, resolvedStoreId);
       } else {
         throw new Error('Unsupported export type.');
       }
 
       if (result.success) {
         await loadStats();
-        onRefresh();
+        await onRefresh(resolvedStoreId);
+        window.dispatchEvent(
+          new CustomEvent('pos-data-imported', {
+            detail: { storeId: resolvedStoreId, summary: result.summary },
+          })
+        );
         setImportSuccess({
           summary: {
             productsAdded: result.summary.productsAdded + result.summary.productsUpdated,
@@ -587,8 +592,8 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
                     <p>• Merges sales and customers without duplicating existing records.</p>
                   ) : (
                     <>
-                      <p>• <strong>FULL REPLACE:</strong> Replaces all current business data with this backup.</p>
-                      <p>• All imported records are moved to your active store account. Admin PIN and login session are preserved.</p>
+                      <p>• <strong>FULL REPLACE (ACTIVE STORE ONLY):</strong> Replaces only this active store account&apos;s data with this backup.</p>
+                      <p>• Other branches/store accounts, products, and records are safely preserved. Admin PIN and login session are preserved.</p>
                     </>
                   )}
                 </div>

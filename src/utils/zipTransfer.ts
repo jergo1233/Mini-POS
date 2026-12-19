@@ -30,7 +30,6 @@ import {
   saveCustomer,
   saveCashier,
   saveResetRequest,
-  clearAllData,
   createPreMergeSafetySnapshot,
   saveAppState,
   Product,
@@ -1048,6 +1047,139 @@ export async function inspectZipFile(file: File, activeStoreId?: string): Promis
  * Execute Products-Only Transfer Import
  * CRITICAL RULE: Updates product info/prices WITHOUT overwriting Cashier's local stock levels!
  */
+function belongsToStore(record: any, targetStoreId: string): boolean {
+  const recStoreId = record?.storeId;
+  if (recStoreId) {
+    return recStoreId === targetStoreId;
+  }
+  return targetStoreId === 'store-main';
+}
+
+function getRecordsFromStore(db: IDBDatabase, storeName: string): Promise<any[]> {
+  return new Promise((resolve) => {
+    if (!db.objectStoreNames.contains(storeName)) {
+      resolve([]);
+      return;
+    }
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+function makeScopedId(originalId: string, activeStoreId: string): string {
+  const suffix = `__${activeStoreId}`;
+  return originalId.endsWith(suffix) ? originalId : `${originalId}${suffix}`;
+}
+
+function allocateUniqueId(
+  preferredId: string,
+  activeStoreId: string,
+  otherBranchIds: Set<string>,
+  usedIds: Set<string>
+): string {
+  if (!otherBranchIds.has(preferredId) && !usedIds.has(preferredId)) {
+    usedIds.add(preferredId);
+    return preferredId;
+  }
+  const scoped = makeScopedId(preferredId, activeStoreId);
+  if (!otherBranchIds.has(scoped) && !usedIds.has(scoped)) {
+    usedIds.add(scoped);
+    return scoped;
+  }
+  let suffix = 1;
+  let candidate = `${scoped}-${suffix}`;
+  while (otherBranchIds.has(candidate) || usedIds.has(candidate)) {
+    suffix++;
+    candidate = `${scoped}-${suffix}`;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function allocateUniqueBarcode(
+  rawBarcode: string | undefined,
+  usedBarcodes: Set<string>,
+  fallbackIndex: number
+): { barcode: string; adjusted: boolean } {
+  const trimmed = (rawBarcode || '').trim();
+  if (trimmed && !usedBarcodes.has(trimmed.toLowerCase())) {
+    usedBarcodes.add(trimmed.toLowerCase());
+    return { barcode: trimmed, adjusted: false };
+  }
+  const base = trimmed || `IMP-${fallbackIndex + 1}`;
+  let suffix = 1;
+  let candidate = trimmed ? `${base}-${suffix}` : `2000${String(fallbackIndex + 1).padStart(8, '0')}`;
+  while (usedBarcodes.has(candidate.toLowerCase())) {
+    suffix++;
+    candidate = `${base}-${suffix}`;
+  }
+  usedBarcodes.add(candidate.toLowerCase());
+  return { barcode: candidate, adjusted: true };
+}
+
+/**
+ * Deletes ONLY records belonging to targetStoreId from business object stores.
+ * Records belonging to all other store accounts/branches remain completely untouched.
+ * Categories still referenced by another branch's products are also preserved.
+ */
+async function clearStoreData(db: IDBDatabase, targetStoreId: string): Promise<void> {
+  const targetStores = [
+    'products',
+    'transactions',
+    'stock_movements',
+    'customers',
+    'cashiers',
+    'product_history',
+    'reset_requests',
+    'categories',
+  ].filter((s) => db.objectStoreNames.contains(s));
+
+  if (targetStores.length === 0) return;
+
+  const existingProducts = await getRecordsFromStore(db, 'products');
+  const otherBranchCategoryIds = new Set<string>();
+  existingProducts.forEach((p: any) => {
+    if (!belongsToStore(p, targetStoreId) && p?.categoryId) {
+      otherBranchCategoryIds.add(p.categoryId);
+    }
+  });
+
+  const storeSnapshots = new Map<string, any[]>();
+  await Promise.all(
+    targetStores.map(async (storeName) => {
+      storeSnapshots.set(storeName, await getRecordsFromStore(db, storeName));
+    })
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      const tx = db.transaction(targetStores, 'readwrite');
+      for (const storeName of targetStores) {
+        const store = tx.objectStore(storeName);
+        const records = storeSnapshots.get(storeName) || [];
+        for (const record of records) {
+          if (!record?.id) continue;
+          if (!belongsToStore(record, targetStoreId)) continue;
+          if (storeName === 'categories' && otherBranchCategoryIds.has(record.id)) continue;
+          store.delete(record.id);
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Failed to clear active store data'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 export async function executeProductsOnlyImport(
   inspection: ZipInspection,
   targetStoreId?: string
@@ -1066,26 +1198,55 @@ export async function executeProductsOnlyImport(
   const zipCategories = inspection.parsedData.categories || [];
   const imagesMap = inspection.parsedData.imagesMap || new Map<string, Blob>();
 
-  // 1. Import Categories (including any missing category referenced by products)
-  const existingCats = await getAllCategories(db);
-  const existingCatIds = new Set(existingCats.map((c) => c.id));
+  // 1. Import Categories strictly scoped so other branches' categories are never overwritten
+  const allExistingCats = await getRecordsFromStore(db, 'categories');
+  const thisBranchCats = allExistingCats.filter((c) => belongsToStore(c, activeStoreId));
+  const otherBranchCats = allExistingCats.filter((c) => !belongsToStore(c, activeStoreId));
+
+  const thisBranchCatIds = new Set(thisBranchCats.map((c) => c.id));
+  const otherBranchCatIds = new Set(otherBranchCats.map((c) => c.id));
+  const categoryIdMap = new Map<string, string>();
   const catsToWrite: Category[] = [];
+
   zipCategories.forEach((cat, idx) => {
     const normalized = normalizeLegacyCategory(cat, idx, activeStoreId);
-    if (normalized && !existingCatIds.has(normalized.id)) {
-      catsToWrite.push(normalized);
-      existingCatIds.add(normalized.id);
+    if (!normalized) return;
+
+    const scopedId = makeScopedId(normalized.id, activeStoreId);
+    if (thisBranchCatIds.has(normalized.id)) {
+      categoryIdMap.set(normalized.id, normalized.id);
+      return;
     }
+    if (thisBranchCatIds.has(scopedId)) {
+      categoryIdMap.set(normalized.id, scopedId);
+      return;
+    }
+
+    const finalCatId = allocateUniqueId(
+      normalized.id,
+      activeStoreId,
+      otherBranchCatIds,
+      thisBranchCatIds
+    );
+    categoryIdMap.set(normalized.id, finalCatId);
+    catsToWrite.push({ ...normalized, id: finalCatId, storeId: activeStoreId });
   });
 
-  // 2. Import Products with Inventory Protection + activeStoreId reassignment + barcode deduplication
-  const allLocalProducts = await getAllProducts(db);
-  const localProdIdMap = new Map(allLocalProducts.map((p) => [p.id, p]));
-  const localBarcodeMap = new Map(
-    allLocalProducts.filter((p) => p.barcode).map((p) => [p.barcode.toLowerCase(), p])
+  // 2. Import Products with Inventory Protection + strict branch isolation + barcode deduplication
+  const allLocalProducts = await getRecordsFromStore(db, 'products');
+  const thisBranchProducts = allLocalProducts.filter((p) => belongsToStore(p, activeStoreId));
+  const otherBranchProducts = allLocalProducts.filter((p) => !belongsToStore(p, activeStoreId));
+
+  const thisBranchProdIdMap = new Map(thisBranchProducts.map((p) => [p.id, p as Product]));
+  const thisBranchBarcodeMap = new Map(
+    thisBranchProducts
+      .filter((p) => p.barcode)
+      .map((p) => [String(p.barcode).toLowerCase(), p as Product])
   );
+  const otherBranchProdIds = new Set(otherBranchProducts.map((p) => p.id));
+  const usedThisBranchProdIds = new Set(thisBranchProducts.map((p) => p.id));
   const usedBarcodes = new Set(
-    allLocalProducts.filter((p) => p.barcode).map((p) => p.barcode.toLowerCase())
+    allLocalProducts.filter((p) => p.barcode).map((p) => String(p.barcode).toLowerCase())
   );
 
   const productsToWrite: Product[] = [];
@@ -1094,18 +1255,42 @@ export async function executeProductsOnlyImport(
     const zipProd = normalizeLegacyProduct(rawProd, idx, activeStoreId);
     if (!zipProd) return;
 
-    if (zipProd.categoryId && !existingCatIds.has(zipProd.categoryId)) {
-      const readableName =
-        zipProd.categoryId
-          .replace(/^cat[-_]/i, '')
-          .replace(/[-_]/g, ' ')
-          .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
-      catsToWrite.push({ id: zipProd.categoryId, name: readableName, storeId: activeStoreId });
-      existingCatIds.add(zipProd.categoryId);
+    let finalCategoryId = zipProd.categoryId || '';
+    if (finalCategoryId) {
+      if (categoryIdMap.has(finalCategoryId)) {
+        finalCategoryId = categoryIdMap.get(finalCategoryId)!;
+      } else {
+        const scopedCatId = makeScopedId(finalCategoryId, activeStoreId);
+        if (thisBranchCatIds.has(finalCategoryId)) {
+          categoryIdMap.set(zipProd.categoryId, finalCategoryId);
+        } else if (thisBranchCatIds.has(scopedCatId)) {
+          categoryIdMap.set(zipProd.categoryId, scopedCatId);
+          finalCategoryId = scopedCatId;
+        } else {
+          const newCatId = allocateUniqueId(
+            finalCategoryId,
+            activeStoreId,
+            otherBranchCatIds,
+            thisBranchCatIds
+          );
+          const readableName =
+            finalCategoryId
+              .replace(/^cat[-_]/i, '')
+              .replace(/[-_]/g, ' ')
+              .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
+          catsToWrite.push({ id: newCatId, name: readableName, storeId: activeStoreId });
+          categoryIdMap.set(zipProd.categoryId, newCatId);
+          finalCategoryId = newCatId;
+        }
+      }
     }
 
-    const existingById = localProdIdMap.get(zipProd.id);
-    const existingByBarcode = zipProd.barcode ? localBarcodeMap.get(zipProd.barcode.toLowerCase()) : undefined;
+    const scopedProdId = makeScopedId(zipProd.id, activeStoreId);
+    const existingById =
+      thisBranchProdIdMap.get(zipProd.id) || thisBranchProdIdMap.get(scopedProdId);
+    const existingByBarcode = zipProd.barcode
+      ? thisBranchBarcodeMap.get(zipProd.barcode.toLowerCase())
+      : undefined;
     const existing = existingById || existingByBarcode;
 
     // Retrieve product image from extracted zip imagesMap if available
@@ -1135,7 +1320,7 @@ export async function executeProductsOnlyImport(
         barcode: existing.barcode,
         price: zipProd.price ?? existing.price,
         cost: zipProd.cost ?? existing.cost,
-        categoryId: zipProd.categoryId || existing.categoryId,
+        categoryId: finalCategoryId || existing.categoryId,
         description: zipProd.description || existing.description,
         image: imageBlob || existing.image,
         stock: existing.stock, // PRESERVE EXISTING LOCAL STOCK!
@@ -1144,24 +1329,26 @@ export async function executeProductsOnlyImport(
         syncStatus: 'synced',
       };
       productsToWrite.push(updatedProduct);
+      thisBranchProdIdMap.set(existing.id, updatedProduct);
       productsUpdated++;
     } else {
-      let finalBarcode = (zipProd.barcode || '').trim();
-      if (!finalBarcode || usedBarcodes.has(finalBarcode.toLowerCase())) {
-        const base = finalBarcode || `IMP-${idx + 1}`;
-        let suffix = 1;
-        let candidate = finalBarcode ? `${base}-${suffix}` : `2000${String(idx + 1).padStart(8, '0')}`;
-        while (usedBarcodes.has(candidate.toLowerCase())) {
-          suffix++;
-          candidate = `${base}-${suffix}`;
-        }
-        finalBarcode = candidate;
-        barcodesAdjusted++;
-      }
-      usedBarcodes.add(finalBarcode.toLowerCase());
+      const finalId = allocateUniqueId(
+        zipProd.id,
+        activeStoreId,
+        otherBranchProdIds,
+        usedThisBranchProdIds
+      );
+      const { barcode: finalBarcode, adjusted } = allocateUniqueBarcode(
+        zipProd.barcode,
+        usedBarcodes,
+        idx
+      );
+      if (adjusted) barcodesAdjusted++;
 
       const newProduct: Product = {
         ...zipProd,
+        id: finalId,
+        categoryId: finalCategoryId,
         barcode: finalBarcode,
         stock: zipProd.stock ?? 0,
         image: imageBlob,
@@ -1171,6 +1358,8 @@ export async function executeProductsOnlyImport(
         syncStatus: 'synced',
       };
       productsToWrite.push(newProduct);
+      thisBranchProdIdMap.set(finalId, newProduct);
+      thisBranchBarcodeMap.set(finalBarcode.toLowerCase(), newProduct);
       productsAdded++;
     }
   });
@@ -1199,7 +1388,7 @@ export async function executeProductsOnlyImport(
 /**
  * Execute Sales Transfer Import
  * Merges sales records from Cashier -> Admin without duplicating transactions,
- * and assigns every imported record to activeStoreId so they appear in Sales & Reports.
+ * strictly isolated per activeStoreId so other branches' records are never overwritten or skipped.
  */
 export async function executeSalesTransferImport(
   inspection: ZipInspection,
@@ -1218,52 +1407,94 @@ export async function executeSalesTransferImport(
   const zipStockMovements = inspection.parsedData.stockMovements || [];
   const zipCustomers = inspection.parsedData.customers || [];
 
-  // Merge Sales Transactions by unique ID & assign activeStoreId
-  const localTxs = await getAllTransactions(db);
-  const localTxIds = new Set(localTxs.map((t) => t.id));
-  const txsToWrite: Transaction[] = [];
-
-  zipTxs.forEach((rawTx, idx) => {
-    const tx = normalizeLegacyTransaction(rawTx, idx, activeStoreId);
-    if (!tx) return;
-    if (!localTxIds.has(tx.id)) {
-      txsToWrite.push({ ...tx, storeId: activeStoreId, syncStatus: 'synced' });
-      localTxIds.add(tx.id);
-    } else {
-      transactionsSkipped++;
-    }
-  });
-  transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
-
-  // Merge Stock Movements by unique ID & assign activeStoreId
-  const localSMs = await getAllStockMovements(db);
-  const localSMIds = new Set(localSMs.map((s) => s.id));
-  const smsToWrite: StockMovement[] = [];
-
-  zipStockMovements.forEach((rawSm, idx) => {
-    const sm = normalizeLegacyStockMovement(rawSm, idx, activeStoreId);
-    if (!sm) return;
-    if (!localSMIds.has(sm.id)) {
-      smsToWrite.push({ ...sm, storeId: activeStoreId, syncStatus: 'synced' });
-      localSMIds.add(sm.id);
-    }
-  });
-  stockMovementsAdded = await putBatchToStore(db, 'stock_movements', smsToWrite);
-
-  // Merge Customers & assign activeStoreId
-  const localCusts = await getAllCustomers(db);
-  const localCustIds = new Set(localCusts.map((c) => c.id));
+  // Merge Customers first so transaction customerId references can be remapped cleanly
+  const allLocalCusts = await getRecordsFromStore(db, 'customers');
+  const thisBranchCustIds = new Set(
+    allLocalCusts.filter((c) => belongsToStore(c, activeStoreId)).map((c) => c.id)
+  );
+  const otherBranchCustIds = new Set(
+    allLocalCusts.filter((c) => !belongsToStore(c, activeStoreId)).map((c) => c.id)
+  );
+  const customerIdMap = new Map<string, string>();
   const custsToWrite: Customer[] = [];
 
   zipCustomers.forEach((rawCust, idx) => {
     const cust = normalizeLegacyCustomer(rawCust, idx, activeStoreId);
     if (!cust) return;
-    if (!localCustIds.has(cust.id)) {
-      custsToWrite.push({ ...cust, storeId: activeStoreId });
-      localCustIds.add(cust.id);
+    const scopedId = makeScopedId(cust.id, activeStoreId);
+    if (thisBranchCustIds.has(cust.id)) {
+      customerIdMap.set(cust.id, cust.id);
+      return;
     }
+    if (thisBranchCustIds.has(scopedId)) {
+      customerIdMap.set(cust.id, scopedId);
+      return;
+    }
+    const finalCustId = allocateUniqueId(
+      cust.id,
+      activeStoreId,
+      otherBranchCustIds,
+      thisBranchCustIds
+    );
+    customerIdMap.set(cust.id, finalCustId);
+    custsToWrite.push({ ...cust, id: finalCustId, storeId: activeStoreId });
   });
   customersAdded = await putBatchToStore(db, 'customers', custsToWrite);
+
+  // Merge Sales Transactions strictly scoped to activeStoreId
+  const allLocalTxs = await getRecordsFromStore(db, 'transactions');
+  const thisBranchTxIds = new Set(
+    allLocalTxs.filter((t) => belongsToStore(t, activeStoreId)).map((t) => t.id)
+  );
+  const otherBranchTxIds = new Set(
+    allLocalTxs.filter((t) => !belongsToStore(t, activeStoreId)).map((t) => t.id)
+  );
+  const txsToWrite: Transaction[] = [];
+
+  zipTxs.forEach((rawTx, idx) => {
+    const tx = normalizeLegacyTransaction(rawTx, idx, activeStoreId);
+    if (!tx) return;
+    const scopedId = makeScopedId(tx.id, activeStoreId);
+    if (thisBranchTxIds.has(tx.id) || thisBranchTxIds.has(scopedId)) {
+      transactionsSkipped++;
+      return;
+    }
+    const finalTxId = allocateUniqueId(tx.id, activeStoreId, otherBranchTxIds, thisBranchTxIds);
+    const mappedCustomerId =
+      tx.customerId && customerIdMap.has(tx.customerId)
+        ? customerIdMap.get(tx.customerId)
+        : tx.customerId;
+    txsToWrite.push({
+      ...tx,
+      id: finalTxId,
+      customerId: mappedCustomerId,
+      storeId: activeStoreId,
+      syncStatus: 'synced',
+    });
+  });
+  transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
+
+  // Merge Stock Movements strictly scoped to activeStoreId
+  const allLocalSMs = await getRecordsFromStore(db, 'stock_movements');
+  const thisBranchSMIds = new Set(
+    allLocalSMs.filter((s) => belongsToStore(s, activeStoreId)).map((s) => s.id)
+  );
+  const otherBranchSMIds = new Set(
+    allLocalSMs.filter((s) => !belongsToStore(s, activeStoreId)).map((s) => s.id)
+  );
+  const smsToWrite: StockMovement[] = [];
+
+  zipStockMovements.forEach((rawSm, idx) => {
+    const sm = normalizeLegacyStockMovement(rawSm, idx, activeStoreId);
+    if (!sm) return;
+    const scopedId = makeScopedId(sm.id, activeStoreId);
+    if (thisBranchSMIds.has(sm.id) || thisBranchSMIds.has(scopedId)) {
+      return;
+    }
+    const finalSMId = allocateUniqueId(sm.id, activeStoreId, otherBranchSMIds, thisBranchSMIds);
+    smsToWrite.push({ ...sm, id: finalSMId, storeId: activeStoreId, syncStatus: 'synced' });
+  });
+  stockMovementsAdded = await putBatchToStore(db, 'stock_movements', smsToWrite);
 
   return {
     success: true,
@@ -1312,10 +1543,9 @@ function putBatchToStore(db: IDBDatabase, storeName: string, records: any[]): Pr
 }
 
 /**
- * Execute Full Restore (True Full Replace)
- * Clears existing business data, reassigns every imported record to the active store account,
- * auto-creates missing categories, deduplicates conflicting barcodes, and strictly preserves
- * receiving device's local Admin PIN, recovery keys, store account list, and login session.
+ * Execute Full Restore (Branch-Scoped Full Replace)
+ * Replaces ONLY the active store account's records, preserving all other branches/store accounts.
+ * Reassigns colliding IDs and barcodes so other branches are never overwritten or stolen.
  */
 export async function executeFullRestore(
   inspection: ZipInspection,
@@ -1328,13 +1558,47 @@ export async function executeFullRestore(
     await createPreMergeSafetySnapshot();
   }
 
-  // Capture local settings & auth credentials for the active store BEFORE clearing business stores
+  // Capture local settings & auth credentials for the active store BEFORE replacing its data
   const initialSettings = await getSettings(targetStoreId, db);
   const activeStoreId = targetStoreId || initialSettings.storeId || 'store-main';
   const currentSettings = await getSettings(activeStoreId, db);
 
-  // Clear all business data stores while keeping `settings` store (PIN, store accounts, active_session) intact
-  await clearAllData(true);
+  // Clear ONLY the active store account's records — keep all other branches & settings intact
+  await clearStoreData(db, activeStoreId);
+
+  // Snapshot remaining IDs and barcodes belonging to OTHER branches to guarantee zero collisions
+  const [
+    otherCats,
+    otherProds,
+    otherTxs,
+    otherSMs,
+    otherCusts,
+    otherCashiers,
+    otherHist,
+    otherReqs,
+  ] = await Promise.all([
+    getRecordsFromStore(db, 'categories'),
+    getRecordsFromStore(db, 'products'),
+    getRecordsFromStore(db, 'transactions'),
+    getRecordsFromStore(db, 'stock_movements'),
+    getRecordsFromStore(db, 'customers'),
+    getRecordsFromStore(db, 'cashiers'),
+    getRecordsFromStore(db, 'product_history'),
+    getRecordsFromStore(db, 'reset_requests'),
+  ]);
+
+  const otherCatIds = new Set(otherCats.map((r) => r.id));
+  const otherProdIds = new Set(otherProds.map((r) => r.id));
+  const otherTxIds = new Set(otherTxs.map((r) => r.id));
+  const otherSMIds = new Set(otherSMs.map((r) => r.id));
+  const otherCustIds = new Set(otherCusts.map((r) => r.id));
+  const otherCashierIds = new Set(otherCashiers.map((r) => r.id));
+  const otherHistIds = new Set(otherHist.map((r) => r.id));
+  const otherReqIds = new Set(otherReqs.map((r) => r.id));
+
+  const usedBarcodes = new Set<string>(
+    otherProds.filter((p) => p?.barcode).map((p) => String(p.barcode).toLowerCase())
+  );
 
   const parsed = inspection.parsedData;
   const imagesMap = parsed.imagesMap || new Map<string, Blob>();
@@ -1350,20 +1614,28 @@ export async function executeFullRestore(
   let barcodesAdjusted = 0;
   let imagesRestored = 0;
 
-  // 1. Prepare Categories (ensure any categoryId referenced by imported products exists)
-  const categoryMap = new Map<string, Category>();
+  // 1. Prepare Categories (scope colliding IDs and track mapping)
+  const usedCatIds = new Set<string>();
+  const categoryIdMap = new Map<string, string>();
+  const categoriesToWriteMap = new Map<string, Category>();
+
   if (Array.isArray(parsed.categories)) {
     parsed.categories.forEach((rawCat, idx) => {
       const normalized = normalizeLegacyCategory(rawCat, idx, activeStoreId);
-      if (normalized) {
-        categoryMap.set(normalized.id, normalized);
-      }
+      if (!normalized) return;
+      const finalCatId = allocateUniqueId(normalized.id, activeStoreId, otherCatIds, usedCatIds);
+      categoryIdMap.set(normalized.id, finalCatId);
+      categoriesToWriteMap.set(finalCatId, {
+        ...normalized,
+        id: finalCatId,
+        storeId: activeStoreId,
+      });
     });
   }
 
-  // 2. Prepare Products (normalize, convert images, deduplicate barcodes, assign activeStoreId)
-  const usedBarcodes = new Set<string>();
+  // 2. Prepare Products (scope colliding IDs, map categoryId, deduplicate barcodes, assign activeStoreId)
   const usedProductIds = new Set<string>();
+  const productIdMap = new Map<string, string>();
   const productsToWrite: Product[] = [];
 
   if (Array.isArray(parsed.products)) {
@@ -1371,42 +1643,44 @@ export async function executeFullRestore(
       const normalized = normalizeLegacyProduct(rawProd, idx, activeStoreId);
       if (!normalized) return;
 
-      // Ensure unique product ID
-      let finalId = normalized.id;
-      if (usedProductIds.has(finalId)) {
-        finalId = `${finalId}-${idx}`;
-      }
-      usedProductIds.add(finalId);
+      const finalId = allocateUniqueId(normalized.id, activeStoreId, otherProdIds, usedProductIds);
+      productIdMap.set(normalized.id, finalId);
 
-      // Ensure unique non-empty barcode to satisfy IndexedDB unique index
-      let finalBarcode = (normalized.barcode || '').trim();
-      if (!finalBarcode || usedBarcodes.has(finalBarcode.toLowerCase())) {
-        const base = finalBarcode || `IMP-${idx + 1}`;
-        let suffix = 1;
-        let candidate = finalBarcode ? `${base}-${suffix}` : `2000${String(idx + 1).padStart(8, '0')}`;
-        while (usedBarcodes.has(candidate.toLowerCase())) {
-          suffix++;
-          candidate = `${base}-${suffix}`;
+      const { barcode: finalBarcode, adjusted } = allocateUniqueBarcode(
+        normalized.barcode,
+        usedBarcodes,
+        idx
+      );
+      if (adjusted) barcodesAdjusted++;
+
+      // Ensure product's category exists and uses the branch-scoped categoryId
+      let finalCategoryId = normalized.categoryId || '';
+      if (finalCategoryId) {
+        if (categoryIdMap.has(finalCategoryId)) {
+          finalCategoryId = categoryIdMap.get(finalCategoryId)!;
+        } else {
+          const newCatId = allocateUniqueId(
+            finalCategoryId,
+            activeStoreId,
+            otherCatIds,
+            usedCatIds
+          );
+          const readableName =
+            finalCategoryId
+              .replace(/^cat[-_]/i, '')
+              .replace(/[-_]/g, ' ')
+              .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
+          categoryIdMap.set(normalized.categoryId, newCatId);
+          categoriesToWriteMap.set(newCatId, {
+            id: newCatId,
+            name: readableName,
+            storeId: activeStoreId,
+          });
+          finalCategoryId = newCatId;
         }
-        finalBarcode = candidate;
-        barcodesAdjusted++;
-      }
-      usedBarcodes.add(finalBarcode.toLowerCase());
-
-      // Ensure product's category exists so filters never hide imported products
-      if (normalized.categoryId && !categoryMap.has(normalized.categoryId)) {
-        const readableName = normalized.categoryId
-          .replace(/^cat[-_]/i, '')
-          .replace(/[-_]/g, ' ')
-          .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
-        categoryMap.set(normalized.categoryId, {
-          id: normalized.categoryId,
-          name: readableName,
-          storeId: activeStoreId,
-        });
       }
 
-      // Resolve product image (ZIP imagesMap or inline base64 data URL)
+      // Resolve product image using ORIGINAL normalized.id
       let imageValue: Blob | string | undefined = undefined;
       if (imagesMap.has(normalized.id)) {
         imageValue = imagesMap.get(normalized.id);
@@ -1429,6 +1703,7 @@ export async function executeFullRestore(
       productsToWrite.push({
         ...normalized,
         id: finalId,
+        categoryId: finalCategoryId,
         barcode: finalBarcode,
         image: imageValue,
         storeId: activeStoreId,
@@ -1438,65 +1713,136 @@ export async function executeFullRestore(
   }
 
   // Write Categories & Products
-  const categoriesToWrite = Array.from(categoryMap.values());
+  const categoriesToWrite = Array.from(categoriesToWriteMap.values());
   categoriesAdded = await putBatchToStore(db, 'categories', categoriesToWrite);
   productsAdded = await putBatchToStore(db, 'products', productsToWrite);
 
-  // 3. Transactions (normalize & assign activeStoreId)
-  if (Array.isArray(parsed.transactions)) {
-    const txsToWrite = parsed.transactions
-      .map((t, idx) => normalizeLegacyTransaction(t, idx, activeStoreId))
-      .filter((t): t is Transaction => t !== null)
-      .map((t) => ({ ...t, storeId: activeStoreId, syncStatus: 'synced' as const }));
-    transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
-  }
-
-  // 4. Stock Movements (normalize & assign activeStoreId)
-  if (Array.isArray(parsed.stockMovements)) {
-    const movementsToWrite = parsed.stockMovements
-      .map((m, idx) => normalizeLegacyStockMovement(m, idx, activeStoreId))
-      .filter((m): m is StockMovement => m !== null)
-      .map((m) => ({ ...m, storeId: activeStoreId, syncStatus: 'synced' as const }));
-    stockMovementsAdded = await putBatchToStore(db, 'stock_movements', movementsToWrite);
-  }
-
-  // 5. Customers (normalize & assign activeStoreId)
+  // 3. Customers (prepare before transactions so customerId references remap cleanly)
+  const usedCustIds = new Set<string>();
+  const customerIdMap = new Map<string, string>();
   if (Array.isArray(parsed.customers)) {
     const customersToWrite = parsed.customers
       .map((c, idx) => normalizeLegacyCustomer(c, idx, activeStoreId))
       .filter((c): c is Customer => c !== null)
-      .map((c) => ({ ...c, storeId: activeStoreId }));
+      .map((c) => {
+        const finalCustId = allocateUniqueId(c.id, activeStoreId, otherCustIds, usedCustIds);
+        customerIdMap.set(c.id, finalCustId);
+        return { ...c, id: finalCustId, storeId: activeStoreId };
+      });
     customersAdded = await putBatchToStore(db, 'customers', customersToWrite);
   }
 
-  // 6. Cashiers (normalize & assign activeStoreId)
+  // 4. Transactions (scope colliding IDs, remap customerId and item productIds, assign activeStoreId)
+  const usedTxIds = new Set<string>();
+  if (Array.isArray(parsed.transactions)) {
+    const txsToWrite = parsed.transactions
+      .map((t, idx) => normalizeLegacyTransaction(t, idx, activeStoreId))
+      .filter((t): t is Transaction => t !== null)
+      .map((t) => {
+        const finalTxId = allocateUniqueId(t.id, activeStoreId, otherTxIds, usedTxIds);
+        const mappedCustomerId =
+          t.customerId && customerIdMap.has(t.customerId)
+            ? customerIdMap.get(t.customerId)
+            : t.customerId;
+        const mappedItems = Array.isArray(t.items)
+          ? t.items.map((item) => ({
+              ...item,
+              productId:
+                item.productId && productIdMap.has(item.productId)
+                  ? productIdMap.get(item.productId)!
+                  : item.productId,
+            }))
+          : t.items;
+        return {
+          ...t,
+          id: finalTxId,
+          customerId: mappedCustomerId,
+          items: mappedItems,
+          storeId: activeStoreId,
+          syncStatus: 'synced' as const,
+        };
+      });
+    transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
+  }
+
+  // 5. Stock Movements (scope colliding IDs, remap productId, assign activeStoreId)
+  const usedSMIds = new Set<string>();
+  if (Array.isArray(parsed.stockMovements)) {
+    const movementsToWrite = parsed.stockMovements
+      .map((m, idx) => normalizeLegacyStockMovement(m, idx, activeStoreId))
+      .filter((m): m is StockMovement => m !== null)
+      .map((m) => {
+        const finalSMId = allocateUniqueId(m.id, activeStoreId, otherSMIds, usedSMIds);
+        const mappedProductId =
+          m.productId && productIdMap.has(m.productId)
+            ? productIdMap.get(m.productId)!
+            : m.productId;
+        return {
+          ...m,
+          id: finalSMId,
+          productId: mappedProductId,
+          storeId: activeStoreId,
+          syncStatus: 'synced' as const,
+        };
+      });
+    stockMovementsAdded = await putBatchToStore(db, 'stock_movements', movementsToWrite);
+  }
+
+  // 6. Cashiers (prepare before reset_requests so cashierId references remap cleanly)
+  const usedCashierIds = new Set<string>();
+  const cashierIdMap = new Map<string, string>();
   if (Array.isArray(parsed.cashiers)) {
     const cashiersToWrite = parsed.cashiers
       .map((c, idx) => normalizeLegacyCashier(c, idx, activeStoreId))
       .filter((c): c is Cashier => c !== null)
-      .map((c) => ({ ...c, storeId: activeStoreId }));
+      .map((c) => {
+        const finalCashierId = allocateUniqueId(
+          c.id,
+          activeStoreId,
+          otherCashierIds,
+          usedCashierIds
+        );
+        cashierIdMap.set(c.id, finalCashierId);
+        return { ...c, id: finalCashierId, storeId: activeStoreId };
+      });
     cashiersAdded = await putBatchToStore(db, 'cashiers', cashiersToWrite);
   }
 
-  // 7. Product History Logs (normalize & assign activeStoreId)
+  // 7. Product History Logs (scope colliding IDs, remap productId, assign activeStoreId)
+  const usedHistIds = new Set<string>();
   if (Array.isArray(parsed.productHistory)) {
     const historyToWrite = parsed.productHistory
       .map((h, idx) => normalizeLegacyHistory(h, idx, activeStoreId))
       .filter((h): h is any => h !== null)
-      .map((h) => ({ ...h, storeId: activeStoreId }));
+      .map((h) => {
+        const finalHistId = allocateUniqueId(h.id, activeStoreId, otherHistIds, usedHistIds);
+        const mappedProductId =
+          h.productId && productIdMap.has(h.productId)
+            ? productIdMap.get(h.productId)!
+            : h.productId;
+        return { ...h, id: finalHistId, productId: mappedProductId, storeId: activeStoreId };
+      });
     productHistoryAdded = await putBatchToStore(db, 'product_history', historyToWrite);
   }
 
-  // 8. Reset Requests (normalize & assign activeStoreId)
+  // 8. Reset Requests (scope colliding IDs, remap cashierId, assign activeStoreId)
+  const usedReqIds = new Set<string>();
   if (Array.isArray(parsed.resetRequests)) {
     const requestsToWrite = parsed.resetRequests
       .map((r, idx) => normalizeLegacyResetRequest(r, idx, activeStoreId))
       .filter((r): r is any => r !== null)
-      .map((r) => ({ ...r, storeId: activeStoreId }));
+      .map((r) => {
+        const finalReqId = allocateUniqueId(r.id, activeStoreId, otherReqIds, usedReqIds);
+        const mappedCashierId =
+          r.cashierId && cashierIdMap.has(r.cashierId)
+            ? cashierIdMap.get(r.cashierId)!
+            : r.cashierId;
+        return { ...r, id: finalReqId, cashierId: mappedCashierId, storeId: activeStoreId };
+      });
     resetRequestsAdded = await putBatchToStore(db, 'reset_requests', requestsToWrite);
   }
 
-  // 9. Restore Settings while strictly preserving local activeStoreId, Admin PIN & Recovery credentials
+  // 9. Restore Settings strictly for activeStoreId while preserving local Admin PIN & Recovery credentials
   if (parsed.settings) {
     const safeSettingsToSave: Settings = {
       ...currentSettings,
@@ -1520,7 +1866,7 @@ export async function executeFullRestore(
 
   return {
     success: true,
-    message: `Full restore completed! Loaded ${productsAdded} products, ${categoriesAdded} categories, ${transactionsAdded} sales records, ${customersAdded} customers, ${cashiersAdded} cashiers, ${stockMovementsAdded} stock movements, and ${productHistoryAdded} history logs into your active store account.`,
+    message: `Full restore completed! Loaded ${productsAdded} products, ${categoriesAdded} categories, ${transactionsAdded} sales records, ${customersAdded} customers, ${cashiersAdded} cashiers, ${stockMovementsAdded} stock movements, and ${productHistoryAdded} history logs into your active store account. Other branches were preserved.`,
     summary: {
       productsAdded,
       productsUpdated: 0,
@@ -1537,4 +1883,5 @@ export async function executeFullRestore(
     },
   };
 }
+
 

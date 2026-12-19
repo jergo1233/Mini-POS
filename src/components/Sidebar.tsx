@@ -39,6 +39,10 @@ interface SidebarProps {
   ownerName: string;
   userRole?: 'admin' | 'cashier';
   userName?: string;
+  productsCount?: number;
+  salesCount?: number;
+  customersCount?: number;
+  cashiersCount?: number;
   pendingResetRequestsCount?: number;
   onLock?: () => void;
   onLogout?: () => void;
@@ -51,23 +55,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ownerName,
   userRole = 'admin',
   userName,
+  productsCount = 0,
+  salesCount = 0,
+  customersCount = 0,
+  cashiersCount = 0,
   pendingResetRequestsCount = 0,
   onLock,
   onLogout,
 }) => {
   const { isInstallable, install, isInstalled } = usePWAInstall();
 
-  const allNavItems = [
-    { id: 'dashboard' as TabType, label: 'Dashboard', icon: LayoutDashboard, roles: ['admin', 'cashier'] },
-    { id: 'pos' as TabType, label: 'POS Terminal', icon: ShoppingCart, roles: ['admin', 'cashier'] },
-    { id: 'sales' as TabType, label: 'Sales History', icon: ReceiptText, roles: ['admin', 'cashier'] },
-    { id: 'products' as TabType, label: 'Products', icon: Package, roles: ['admin'] },
-    { id: 'inventory' as TabType, label: 'Inventory', icon: Boxes, roles: ['admin'] },
-    { id: 'reports' as TabType, label: 'Reports', icon: BarChart3, roles: ['admin'] },
-    { id: 'cashiers' as TabType, label: 'Cashier Access', icon: UserCheck, roles: ['admin'], badge: pendingResetRequestsCount },
-    { id: 'customers' as TabType, label: 'Customers', icon: Users, roles: ['admin', 'cashier'] },
-    { id: 'backup' as TabType, label: 'Backup & Transfer', icon: Download, roles: ['admin'] },
-    { id: 'settings' as TabType, label: 'Settings', icon: SettingsIcon, roles: ['admin'] },
+  const allNavItems: Array<{
+    id: TabType;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    roles: string[];
+    badge?: number;
+    count?: number;
+  }> = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['admin', 'cashier'] },
+    { id: 'pos', label: 'POS Terminal', icon: ShoppingCart, roles: ['admin', 'cashier'] },
+    { id: 'sales', label: 'Sales History', icon: ReceiptText, roles: ['admin', 'cashier'], count: salesCount },
+    { id: 'products', label: 'Products', icon: Package, roles: ['admin'], count: productsCount },
+    { id: 'inventory', label: 'Inventory', icon: Boxes, roles: ['admin'], count: productsCount },
+    { id: 'reports', label: 'Reports', icon: BarChart3, roles: ['admin'] },
+    { id: 'cashiers', label: 'Cashier Access', icon: UserCheck, roles: ['admin'], badge: pendingResetRequestsCount, count: cashiersCount },
+    { id: 'customers', label: 'Customers', icon: Users, roles: ['admin', 'cashier'], count: customersCount },
+    { id: 'backup', label: 'Backup & Transfer', icon: Download, roles: ['admin'] },
+    { id: 'settings', label: 'Settings', icon: SettingsIcon, roles: ['admin'] },
   ];
 
   const visibleNavItems = allNavItems.filter((item) =>
@@ -130,6 +145,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {item.badge && item.badge > 0 ? (
                 <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-500 text-white animate-pulse">
                   {item.badge}
+                </span>
+              ) : item.count && item.count > 0 ? (
+                <span
+                  className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${
+                    isActive
+                      ? 'bg-white/25 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {item.count}
                 </span>
               ) : null}
             </button>
