@@ -12,7 +12,8 @@ import {
   Settings as SettingsIcon,
   Lock,
   LogOut,
-  Package
+  Package,
+  QrCode
 } from 'lucide-react';
 import { TabType } from './Sidebar';
 
@@ -47,12 +48,14 @@ export const MoreMenuModal: React.FC<MoreMenuModalProps> = ({
     { id: 'reports', label: 'Business Reports', icon: BarChart3 },
     { id: 'cashiers', label: 'Cashier Accounts & PINs', icon: UserCheck, badge: pendingResetRequestsCount },
     { id: 'customers', label: 'Customers', icon: Users },
+    { id: 'qr-transfer', label: 'QR Sync & Transfer', icon: QrCode },
     { id: 'backup', label: 'Backup & ZIP Transfer', icon: Package },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ];
 
   const cashierItems: MoreMenuItem[] = [
     { id: 'sales', label: 'Sales History', icon: ReceiptText },
+    { id: 'qr-transfer', label: 'QR Sync & Transfer', icon: QrCode },
     { id: 'customers', label: 'Customers', icon: Users },
   ];
 

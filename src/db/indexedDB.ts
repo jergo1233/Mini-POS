@@ -6,7 +6,7 @@
  */
 
 const DB_NAME = 'MiniUniversalPOS';
-const DB_VERSION = 6;
+const DB_VERSION = 7;
 
 export interface StoreAccount {
   id: string; // e.g. 'store-main', 'store-1728320400000'
@@ -306,6 +306,11 @@ export function openDB(): Promise<IDBDatabase> {
         const conflictStore = db.createObjectStore('order_conflicts', { keyPath: 'id' });
         conflictStore.createIndex('status', 'status', { unique: false });
         conflictStore.createIndex('detectedAt', 'detectedAt', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('qr_chunks_buffer')) {
+        const bufferStore = db.createObjectStore('qr_chunks_buffer', { keyPath: 'id' });
+        bufferStore.createIndex('batchId', 'batchId', { unique: false });
       }
     };
   });

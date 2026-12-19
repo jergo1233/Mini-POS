@@ -9,7 +9,8 @@ import {
   Users,
   Star,
   RefreshCw,
-  Check
+  Eye,
+  X
 } from 'lucide-react';
 import {
   Transaction,
@@ -19,7 +20,9 @@ import {
   getAllAccessLogs,
   getAllOrderConflicts,
   saveOrderConflict,
-  saveTransaction
+  saveTransaction,
+  saveAccessLog,
+  getDeviceIdentifier
 } from '../db/indexedDB';
 
 interface CashierLeaderboardViewProps {
@@ -35,6 +38,9 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
   const [accessLogs, setAccessLogs] = useState<AccessLog[]>([]);
   const [conflicts, setConflicts] = useState<OrderConflict[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Conflict Inspection Modal state
+  const [inspectingConflict, setInspectingConflict] = useState<OrderConflict | null>(null);
 
   const loadData = async () => {
     try {
@@ -110,8 +116,8 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
 
   const leaderboardList = Array.from(cashierMap.values()).sort((a, b) => b.totalRevenue - a.totalRevenue);
 
-  // Conflict resolution handler
-  const handleResolveConflict = async (conflict: OrderConflict, resolution: 'keep_existing' | 'overwrite') => {
+  // Conflict resolution handler with audit logging
+  const handleResolveConflict = async (conflict: OrderConflict, resolution: 'keep_existing' | 'overwrite' | 'flag_audit') => {
     try {
       if (resolution === 'overwrite') {
         await saveTransaction({
@@ -120,11 +126,22 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
           syncStatus: 'synced',
         });
       }
-      // Update conflict status in db
-      // For now we remove or mark resolved
+
+      // Log resolution to access audit trail
+      await saveAccessLog({
+        log_id: `log-conf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        cashier_id: settings?.ownerName || 'Admin',
+        role: 'admin',
+        action: 'PRICE_OVERRIDE', // or audit flag
+        device_id: getDeviceIdentifier(),
+        timestamp: new Date().toISOString(),
+        storeId: settings?.storeId || 'store-main',
+      });
+
       const updatedConflicts = conflicts.filter(c => c.id !== conflict.id);
       setConflicts(updatedConflicts);
-      alert(`Conflict for Receipt #${conflict.receiptNo} resolved successfully.`);
+      setInspectingConflict(null);
+      alert(`Conflict for Receipt #${conflict.receiptNo} marked as resolved (${resolution}).`);
       onRefreshData();
     } catch (e) {
       alert('Failed to resolve conflict.');
@@ -140,7 +157,7 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
             <span>Cashier Badges, Rewards & Leaderboard</span>
           </h2>
           <p className="text-sm text-slate-500">
-            Admin-computed performance rankings, earned badges, and order conflict resolution.
+            Admin-computed performance rankings, earned badges, and order conflict review queue.
           </p>
         </div>
         <button
@@ -152,7 +169,7 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
         </button>
       </div>
 
-      {/* Order Conflicts Alert Section if any pending conflicts */}
+      {/* Order Conflicts Review Queue */}
       {conflicts.length > 0 && (
         <div className="p-5 rounded-3xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 space-y-4 shadow-sm">
           <div className="flex items-center gap-3">
@@ -161,10 +178,10 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
             </div>
             <div>
               <h3 className="text-base font-bold text-rose-950 dark:text-rose-100">
-                Pending Order Conflicts ({conflicts.length})
+                Order Conflicts Review Queue ({conflicts.length})
               </h3>
               <p className="text-xs text-rose-700 dark:text-rose-300">
-                Receipts imported with matching IDs but different contents require admin review.
+                Receipt IDs with differing content hashes detected during QR imports. Inspect & resolve below.
               </p>
             </div>
           </div>
@@ -182,16 +199,11 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => handleResolveConflict(conf, 'keep_existing')}
-                    className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-200 cursor-pointer"
+                    onClick={() => setInspectingConflict(conf)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-950 dark:text-blue-400 text-xs font-bold hover:bg-blue-100 cursor-pointer"
                   >
-                    Keep Existing
-                  </button>
-                  <button
-                    onClick={() => handleResolveConflict(conf, 'overwrite')}
-                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-bold text-white shadow-xs cursor-pointer"
-                  >
-                    Overwrite with Incoming
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Inspect & Resolve</span>
                   </button>
                 </div>
               </div>
@@ -203,9 +215,7 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
       {/* Leaderboard Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
         {leaderboardList.map((cashier, index) => {
-          // Compute badges
           const isTopSeller = index === 0;
-          const isFast = cashier.orderCount >= 5;
           const isZeroError = cashier.voidAttempts === 0 && cashier.priceOverrides === 0;
 
           return (
@@ -290,6 +300,74 @@ export const CashierLeaderboardView: React.FC<CashierLeaderboardViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Conflict Inspection Modal */}
+      {inspectingConflict && (
+        <div className="fixed inset-0 z-[100005] flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-4">
+          <div className="w-full max-w-2xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-rose-600" />
+                <span>Inspect Order Conflict (Receipt #{inspectingConflict.receiptNo})</span>
+              </h3>
+              <button onClick={() => setInspectingConflict(null)} className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Existing Order */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+                <h4 className="font-bold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  Existing Local Order
+                </h4>
+                <div className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+                  <div>Date: <span className="font-mono">{new Date(inspectingConflict.existingOrder.date).toLocaleString()}</span></div>
+                  <div>Total: <strong className="text-slate-900 dark:text-white">{settings?.currency || '$'}{inspectingConflict.existingOrder.total.toFixed(2)}</strong></div>
+                  <div>Cashier: <strong>{inspectingConflict.existingOrder.cashier || 'Admin'}</strong></div>
+                  <div>Items: {inspectingConflict.existingOrder.items?.length || 0} items</div>
+                  <div className="font-mono text-[10px] text-slate-500 break-all">Hash: {inspectingConflict.contentHashExisting}</div>
+                </div>
+              </div>
+
+              {/* Incoming Order */}
+              <div className="p-4 rounded-2xl bg-blue-50/50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 space-y-3">
+                <h4 className="font-bold text-xs uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                  Incoming QR Order
+                </h4>
+                <div className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+                  <div>Date: <span className="font-mono">{new Date(inspectingConflict.incomingOrder.date).toLocaleString()}</span></div>
+                  <div>Total: <strong className="text-slate-900 dark:text-white">{settings?.currency || '$'}{inspectingConflict.incomingOrder.total.toFixed(2)}</strong></div>
+                  <div>Cashier: <strong>{inspectingConflict.incomingOrder.cashier || 'Admin'}</strong></div>
+                  <div>Items: {inspectingConflict.incomingOrder.items?.length || 0} items</div>
+                  <div className="font-mono text-[10px] text-slate-500 break-all">Hash: {inspectingConflict.contentHashIncoming}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+              <button
+                onClick={() => handleResolveConflict(inspectingConflict, 'keep_existing')}
+                className="px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Keep Existing (Ignore Incoming)
+              </button>
+              <button
+                onClick={() => handleResolveConflict(inspectingConflict, 'flag_audit')}
+                className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-xs font-bold text-white shadow-xs cursor-pointer"
+              >
+                Flag for Audit & Resolve
+              </button>
+              <button
+                onClick={() => handleResolveConflict(inspectingConflict, 'overwrite')}
+                className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-bold text-white shadow-xs cursor-pointer"
+              >
+                Overwrite with Incoming
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
