@@ -83,6 +83,8 @@ export interface ZipInspection {
     stockMovementsToAdd: number;
     customersToAdd: number;
     cashiersToAdd: number;
+    productHistoryToAdd?: number;
+    resetRequestsToAdd?: number;
     imagesCount: number;
   };
   conflicts: string[];
@@ -113,6 +115,9 @@ export interface ImportExecutionResult {
     stockMovementsAdded: number;
     customersAdded: number;
     cashiersAdded: number;
+    productHistoryAdded?: number;
+    resetRequestsAdded?: number;
+    barcodesAdjusted?: number;
     imagesRestored: number;
   };
 }
@@ -373,10 +378,238 @@ export async function exportSalesTransferZip(): Promise<void> {
 // 2. ZIP INSPECTION & VALIDATION ENGINE
 // ============================================================================
 
+function toFiniteNumber(val: any, fallback = 0): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/[^0-9.-]/g, '');
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function toIsoDate(val: any, fallback?: string): string {
+  const defaultIso = fallback || new Date().toISOString();
+  if (!val) return defaultIso;
+  if (typeof val === 'string') {
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? defaultIso : d.toISOString();
+  }
+  if (typeof val === 'number') {
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? defaultIso : d.toISOString();
+  }
+  return defaultIso;
+}
+
+function extractLegacyArray(root: any, keys: string[]): any[] {
+  if (!root || typeof root !== 'object') return [];
+  const containers = [root, root.data, root.backup, root.payload, root.database].filter(
+    (c) => c && typeof c === 'object'
+  );
+  for (const container of containers) {
+    for (const key of keys) {
+      if (Array.isArray(container[key])) {
+        return container[key];
+      }
+    }
+  }
+  return [];
+}
+
+function extractLegacySettings(root: any): Settings | undefined {
+  if (!root || typeof root !== 'object') return undefined;
+  const containers = [root, root.data, root.backup, root.payload].filter(
+    (c) => c && typeof c === 'object'
+  );
+  for (const container of containers) {
+    if (container.settings && typeof container.settings === 'object' && !Array.isArray(container.settings)) {
+      return container.settings as Settings;
+    }
+  }
+  return undefined;
+}
+
+function normalizeLegacyCategory(raw: any, index: number, targetStoreId?: string): Category | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || raw.categoryId || `cat-imp-${index + 1}`).trim();
+  const name = String(raw.name || raw.title || raw.label || id).trim();
+  if (!id || !name) return null;
+  return {
+    id,
+    name,
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyProduct(raw: any, index: number, targetStoreId?: string): Product | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || raw.productName || raw.title || '').trim();
+  if (!name) return null;
+  const id = String(raw.id || raw.productId || `prod-imp-${Date.now()}-${index}`).trim();
+  const nowIso = new Date().toISOString();
+  const rawBarcode = raw.barcode !== undefined && raw.barcode !== null ? String(raw.barcode).trim() : '';
+  const rawSku = raw.sku !== undefined && raw.sku !== null ? String(raw.sku).trim() : '';
+  const categoryId = String(raw.categoryId || raw.category_id || raw.category || 'cat-imported').trim() || 'cat-imported';
+  return {
+    ...raw,
+    id,
+    name,
+    sku: rawSku || `SKU-${id.slice(-6).toUpperCase()}`,
+    barcode: rawBarcode,
+    price: Math.max(0, toFiniteNumber(raw.price ?? raw.unitPrice ?? raw.sellingPrice, 0)),
+    cost: raw.cost !== undefined ? Math.max(0, toFiniteNumber(raw.cost, 0)) : undefined,
+    stock: Math.max(0, Math.round(toFiniteNumber(raw.stock ?? raw.quantity ?? raw.qty, 0))),
+    categoryId,
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    image: raw.image,
+    createdAt: toIsoDate(raw.createdAt || raw.created_at, nowIso),
+    updatedAt: toIsoDate(raw.updatedAt || raw.updated_at, nowIso),
+    syncStatus: 'synced',
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyTransaction(raw: any, index: number, targetStoreId?: string): Transaction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || raw.transactionId || `tx-imp-${Date.now()}-${index}`).trim();
+  const date = toIsoDate(raw.date || raw.timestamp || raw.createdAt || raw.created_at);
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items = rawItems
+    .filter((it: any) => it && typeof it === 'object')
+    .map((it: any, i: number) => {
+      const qty = Math.max(0, toFiniteNumber(it.quantity ?? it.qty, 1));
+      const price = Math.max(0, toFiniteNumber(it.price ?? it.unitPrice, 0));
+      const subtotal = toFiniteNumber(it.subtotal ?? it.lineTotal, price * qty);
+      return {
+        productId: String(it.productId || it.product_id || it.id || `item-${i}`),
+        name: String(it.name || it.productName || 'Item'),
+        price,
+        quantity: qty,
+        subtotal,
+        image: it.image,
+      };
+    });
+
+  const computedSubtotal = items.reduce((s: number, it: any) => s + (it.subtotal || 0), 0);
+  const subtotal = toFiniteNumber(raw.subtotal, computedSubtotal);
+  const discount = Math.max(0, toFiniteNumber(raw.discount, 0));
+  const total = toFiniteNumber(raw.total ?? raw.grandTotal, Math.max(0, subtotal - discount));
+  const payment = toFiniteNumber(raw.payment ?? raw.amountPaid ?? raw.cash, total);
+  const change = toFiniteNumber(raw.change, Math.max(0, payment - total));
+  const status = raw.status === 'refunded' ? 'refunded' : 'completed';
+
+  return {
+    ...raw,
+    id,
+    receiptNo: String(raw.receiptNo || raw.receipt_no || raw.orderNo || `RCP-${id.slice(-6).toUpperCase()}`),
+    date,
+    items,
+    subtotal,
+    discount,
+    total,
+    payment,
+    change,
+    customerId: raw.customerId || raw.customer_id || undefined,
+    customerName: raw.customerName || raw.customer_name || undefined,
+    cashier: raw.cashier || raw.cashierName || raw.user || undefined,
+    status,
+    syncStatus: 'synced',
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyStockMovement(raw: any, index: number, targetStoreId?: string): StockMovement | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || `sm-imp-${Date.now()}-${index}`).trim();
+  const allowedTypes = new Set(['restock', 'sale', 'adjustment', 'return', 'initial']);
+  const rawType = String(raw.type || 'adjustment').toLowerCase();
+  const type = (allowedTypes.has(rawType) ? rawType : 'adjustment') as StockMovement['type'];
+  return {
+    ...raw,
+    id,
+    productId: String(raw.productId || raw.product_id || ''),
+    productName: String(raw.productName || raw.product_name || 'Product'),
+    quantityChange: toFiniteNumber(raw.quantityChange ?? raw.quantity_change ?? raw.delta, 0),
+    type,
+    user: String(raw.user || raw.performedBy || 'Admin'),
+    role: raw.role === 'cashier' ? 'cashier' : 'admin',
+    timestamp: toIsoDate(raw.timestamp || raw.date || raw.createdAt),
+    syncStatus: 'synced',
+    referenceId: raw.referenceId || raw.reference_id || undefined,
+    stockBefore: raw.stockBefore !== undefined ? toFiniteNumber(raw.stockBefore, 0) : undefined,
+    stockAfter: raw.stockAfter !== undefined ? toFiniteNumber(raw.stockAfter, 0) : undefined,
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyCustomer(raw: any, index: number, targetStoreId?: string): Customer | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || raw.fullName || '').trim();
+  if (!name) return null;
+  const id = String(raw.id || `cust-imp-${Date.now()}-${index}`).trim();
+  return {
+    ...raw,
+    id,
+    name,
+    contact: String(raw.contact || raw.phone || raw.mobile || ''),
+    address: String(raw.address || ''),
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    createdAt: toIsoDate(raw.createdAt || raw.created_at),
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyCashier(raw: any, index: number, targetStoreId?: string): Cashier | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || raw.fullName || raw.username || '').trim();
+  if (!name) return null;
+  const id = String(raw.id || `cash-imp-${Date.now()}-${index}`).trim();
+  return {
+    ...raw,
+    id,
+    name,
+    active: raw.active !== false,
+    createdAt: toIsoDate(raw.createdAt || raw.created_at),
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyHistory(raw: any, index: number, targetStoreId?: string): any | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || `hist-imp-${Date.now()}-${index}`).trim();
+  return {
+    ...raw,
+    id,
+    productId: String(raw.productId || raw.product_id || ''),
+    productName: String(raw.productName || raw.product_name || 'Product'),
+    barcode: String(raw.barcode || ''),
+    sku: String(raw.sku || ''),
+    action: raw.action || 'edit',
+    timestamp: toIsoDate(raw.timestamp || raw.date || raw.createdAt),
+    details: String(raw.details || ''),
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
+function normalizeLegacyResetRequest(raw: any, index: number, targetStoreId?: string): any | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || `req-imp-${Date.now()}-${index}`).trim();
+  return {
+    ...raw,
+    id,
+    status: raw.status || 'pending',
+    requestedAt: toIsoDate(raw.requestedAt || raw.requested_at || raw.createdAt),
+    syncStatus: 'synced',
+    storeId: targetStoreId || raw.storeId,
+  };
+}
+
 /**
- * Safely inspect and validate a user-selected ZIP file before importing
+ * Safely inspect and validate a user-selected ZIP or Legacy JSON file before importing
  */
-export async function inspectZipFile(file: File): Promise<ZipInspection> {
+export async function inspectZipFile(file: File, activeStoreId?: string): Promise<ZipInspection> {
   const result: ZipInspection = {
     valid: false,
     exportType: 'full_backup',
@@ -392,51 +625,133 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
       stockMovementsToAdd: 0,
       customersToAdd: 0,
       cashiersToAdd: 0,
+      productHistoryToAdd: 0,
+      resetRequestsToAdd: 0,
       imagesCount: 0,
     },
     conflicts: [],
     parsedData: {},
   };
 
-  // Max ZIP size limit: 100MB
+  // Max size limit: 100MB
   if (file.size > 100 * 1024 * 1024) {
-    result.error = 'ZIP archive exceeds maximum supported file size limit of 100MB.';
+    result.error = 'Backup file exceeds maximum supported file size limit of 100MB.';
     return result;
   }
 
-  // Support for legacy JSON files
+  // Support for legacy JSON files (handles root-level, nested data wrapper, camelCase & snake_case)
   if (file.name.toLowerCase().endsWith('.json')) {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
+      const cleanedText = text.replace(/^\uFEFF/, '').trim();
+      const parsed = JSON.parse(cleanedText);
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        result.error = 'Invalid JSON backup format. Expected a backup object.';
+        return result;
+      }
+
+      const rawProducts = extractLegacyArray(parsed, ['products', 'items']);
+      const rawCategories = extractLegacyArray(parsed, ['categories']);
+      const rawTransactions = extractLegacyArray(parsed, ['transactions', 'sales', 'orders']);
+      const rawStockMovements = extractLegacyArray(parsed, ['stockMovements', 'stock_movements', 'inventoryMovements']);
+      const rawCustomers = extractLegacyArray(parsed, ['customers']);
+      const rawCashiers = extractLegacyArray(parsed, ['cashiers', 'staff']);
+      const rawProductHistory = extractLegacyArray(parsed, ['productHistory', 'product_history', 'history']);
+      const rawResetRequests = extractLegacyArray(parsed, ['resetRequests', 'reset_requests']);
+      const parsedSettings = extractLegacySettings(parsed);
+
+      const normalizedProducts = rawProducts
+        .map((p, i) => normalizeLegacyProduct(p, i, activeStoreId))
+        .filter((p): p is Product => p !== null);
+      const normalizedCategories = rawCategories
+        .map((c, i) => normalizeLegacyCategory(c, i, activeStoreId))
+        .filter((c): c is Category => c !== null);
+      const normalizedTransactions = rawTransactions
+        .map((t, i) => normalizeLegacyTransaction(t, i, activeStoreId))
+        .filter((t): t is Transaction => t !== null);
+      const normalizedStockMovements = rawStockMovements
+        .map((m, i) => normalizeLegacyStockMovement(m, i, activeStoreId))
+        .filter((m): m is StockMovement => m !== null);
+      const normalizedCustomers = rawCustomers
+        .map((c, i) => normalizeLegacyCustomer(c, i, activeStoreId))
+        .filter((c): c is Customer => c !== null);
+      const normalizedCashiers = rawCashiers
+        .map((c, i) => normalizeLegacyCashier(c, i, activeStoreId))
+        .filter((c): c is Cashier => c !== null);
+      const normalizedHistory = rawProductHistory
+        .map((h, i) => normalizeLegacyHistory(h, i, activeStoreId))
+        .filter((h): h is any => h !== null);
+      const normalizedResetRequests = rawResetRequests
+        .map((r, i) => normalizeLegacyResetRequest(r, i, activeStoreId))
+        .filter((r): r is any => r !== null);
+
+      const hasAnyData =
+        normalizedProducts.length > 0 ||
+        normalizedCategories.length > 0 ||
+        normalizedTransactions.length > 0 ||
+        normalizedStockMovements.length > 0 ||
+        normalizedCustomers.length > 0 ||
+        normalizedCashiers.length > 0 ||
+        normalizedHistory.length > 0 ||
+        normalizedResetRequests.length > 0 ||
+        Boolean(parsedSettings);
+
+      if (!hasAnyData) {
+        result.error = 'No recognized POS backup data found inside this JSON file.';
+        return result;
+      }
+
+      const inlineImagesCount = normalizedProducts.filter(
+        (p) => typeof p.image === 'string' && p.image.startsWith('data:')
+      ).length;
+
       result.exportType = 'legacy_json';
       result.parsedData = {
-        products: parsed.products || [],
-        categories: parsed.categories || [],
-        transactions: parsed.transactions || [],
-        stockMovements: parsed.stockMovements || [],
-        customers: parsed.customers || [],
-        cashiers: parsed.cashiers || [],
-        settings: parsed.settings,
-        productHistory: parsed.productHistory || [],
+        products: normalizedProducts,
+        categories: normalizedCategories,
+        transactions: normalizedTransactions,
+        stockMovements: normalizedStockMovements,
+        customers: normalizedCustomers,
+        cashiers: normalizedCashiers,
+        settings: parsedSettings,
+        productHistory: normalizedHistory,
+        resetRequests: normalizedResetRequests,
       };
-      result.storeName = parsed.metadata?.storeName || parsed.settings?.storeName;
-      result.exportedAt = parsed.exportedAt || parsed.metadata?.timestamp;
+      result.storeName =
+        parsed.metadata?.storeName ||
+        parsed.storeName ||
+        parsedSettings?.storeName ||
+        'Legacy Backup';
+      result.ownerName = parsed.metadata?.ownerName || parsedSettings?.ownerName;
+      result.exportedAt =
+        parsed.exportedAt ||
+        parsed.metadata?.timestamp ||
+        parsed.metadata?.exportedAt ||
+        parsed.timestamp;
       result.valid = true;
-      
-      // Perform counts for legacy JSON
-      const localProducts = await getAllProducts();
-      const localProdIds = new Set(localProducts.map(p => p.id));
-      for (const p of (result.parsedData.products || [])) {
+
+      // Accurate preview counts against active store
+      const localProducts = await getAllProducts(activeStoreId);
+      const localProdIds = new Set(localProducts.map((p) => p.id));
+      for (const p of normalizedProducts) {
         if (localProdIds.has(p.id)) result.counts.productsToUpdate++;
         else result.counts.productsToAdd++;
       }
-      result.counts.categoriesToAdd = (result.parsedData.categories || []).length;
-      result.counts.transactionsToAdd = (result.parsedData.transactions || []).length;
+
+      result.counts.categoriesToAdd = normalizedCategories.length;
+      result.counts.transactionsToAdd = normalizedTransactions.length;
+      result.counts.stockMovementsToAdd = normalizedStockMovements.length;
+      result.counts.customersToAdd = normalizedCustomers.length;
+      result.counts.cashiersToAdd = normalizedCashiers.length;
+      result.counts.productHistoryToAdd = normalizedHistory.length;
+      result.counts.resetRequestsToAdd = normalizedResetRequests.length;
+      result.counts.imagesCount = inlineImagesCount;
 
       return result;
     } catch (err) {
-      result.error = 'Failed to parse legacy JSON backup file.';
+      console.error('Legacy JSON parse error:', err);
+      result.error = 'Failed to parse legacy JSON backup file. Make sure it is valid JSON.';
       return result;
     }
   }
@@ -605,9 +920,11 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
     }
 
     // 5. Compare with local IndexedDB records to count additions & updates
-    const localProducts = await getAllProducts();
+    const localProducts = await getAllProducts(activeStoreId);
     const localProdIdMap = new Map(localProducts.map((p) => [p.id, p]));
-    const localBarcodeMap = new Map(localProducts.map((p) => [p.barcode.toLowerCase(), p]));
+    const localBarcodeMap = new Map(
+      localProducts.filter((p) => p.barcode).map((p) => [p.barcode.toLowerCase(), p])
+    );
 
     for (const p of products) {
       const existingById = localProdIdMap.get(p.id);
@@ -633,7 +950,7 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
     }
 
     if (result.parsedData.transactions) {
-      const localTxs = await getAllTransactions();
+      const localTxs = await getAllTransactions(activeStoreId);
       const localTxIds = new Set(localTxs.map((t) => t.id));
       for (const t of result.parsedData.transactions) {
         if (localTxIds.has(t.id)) {
@@ -643,6 +960,12 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
         }
       }
     }
+
+    result.counts.stockMovementsToAdd = (result.parsedData.stockMovements || []).length;
+    result.counts.customersToAdd = (result.parsedData.customers || []).length;
+    result.counts.cashiersToAdd = (result.parsedData.cashiers || []).length;
+    result.counts.productHistoryToAdd = (result.parsedData.productHistory || []).length;
+    result.counts.resetRequestsToAdd = (result.parsedData.resetRequests || []).length;
 
     result.valid = true;
     return result;
@@ -848,12 +1171,44 @@ export async function executeSalesTransferImport(
 }
 
 /**
- * Execute Full Restore
- * Restores complete business dataset while strictly preserving receiving device's local Admin PIN & recovery keys
+ * Helper to write a batch of records to an IndexedDB object store and wait for tx.oncomplete
+ */
+function putBatchToStore(db: IDBDatabase, storeName: string, records: any[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(storeName) || records.length === 0) {
+      resolve(0);
+      return;
+    }
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      let written = 0;
+      for (const record of records) {
+        if (!record || !record.id) continue;
+        const req = store.put(record);
+        req.onsuccess = () => {
+          written++;
+        };
+      }
+      tx.oncomplete = () => resolve(written);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error(`IndexedDB write aborted for ${storeName}`));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+/**
+ * Execute Full Restore (True Full Replace)
+ * Clears existing business data, reassigns every imported record to the active store account,
+ * auto-creates missing categories, deduplicates conflicting barcodes, and strictly preserves
+ * receiving device's local Admin PIN, recovery keys, store account list, and login session.
  */
 export async function executeFullRestore(
   inspection: ZipInspection,
-  createSafetyBackup = true
+  createSafetyBackup = true,
+  targetStoreId?: string
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
 
@@ -861,194 +1216,180 @@ export async function executeFullRestore(
     await createPreMergeSafetySnapshot();
   }
 
-  // Preserve local authentication credentials
-  const currentSettings = await getSettings(db);
+  // Capture local settings & auth credentials for the active store BEFORE clearing business stores
+  const initialSettings = await getSettings(targetStoreId, db);
+  const activeStoreId = targetStoreId || initialSettings.storeId || 'store-main';
+  const currentSettings = await getSettings(activeStoreId, db);
 
-  let productsAdded = 0;
-  let productsUpdated = 0;
-  let categoriesAdded = 0;
-  let transactionsAdded = 0;
-  let customersAdded = 0;
-  let cashiersAdded = 0;
-  let stockMovementsAdded = 0;
-  let historyAdded = 0;
-  let resetRequestsAdded = 0;
-  let imagesRestored = 0;
+  // Clear all business data stores while keeping `settings` store (PIN, store accounts, active_session) intact
+  await clearAllData(true);
 
   const parsed = inspection.parsedData;
   const imagesMap = parsed.imagesMap || new Map<string, Blob>();
 
-  // Restore Categories (Merge: Add if not exists)
+  let categoriesAdded = 0;
+  let productsAdded = 0;
+  let transactionsAdded = 0;
+  let customersAdded = 0;
+  let cashiersAdded = 0;
+  let stockMovementsAdded = 0;
+  let productHistoryAdded = 0;
+  let resetRequestsAdded = 0;
+  let barcodesAdjusted = 0;
+  let imagesRestored = 0;
+
+  // 1. Prepare Categories (ensure any categoryId referenced by imported products exists)
+  const categoryMap = new Map<string, Category>();
   if (Array.isArray(parsed.categories)) {
-    const localCategories = await getAllCategories(db);
-    const localCatIds = new Set(localCategories.map((c) => c.id));
-    for (const cat of parsed.categories) {
-      if (cat && cat.id && cat.name) {
-        if (!localCatIds.has(cat.id)) {
-          await saveCategory(cat, db);
-          categoriesAdded++;
-        }
+    parsed.categories.forEach((rawCat, idx) => {
+      const normalized = normalizeLegacyCategory(rawCat, idx, activeStoreId);
+      if (normalized) {
+        categoryMap.set(normalized.id, normalized);
       }
-    }
+    });
   }
 
-  // Pre-fetch all local transactions, stock movements, etc. to protect and merge stocks correctly
-  const localTransactions = await getAllTransactions();
-  const localTxIds = new Set(localTransactions.map(t => t.id));
+  // 2. Prepare Products (normalize, convert images, deduplicate barcodes, assign activeStoreId)
+  const usedBarcodes = new Set<string>();
+  const usedProductIds = new Set<string>();
+  const productsToWrite: Product[] = [];
 
-  const localStockMovements = await getAllStockMovements(db);
-  const localSMIds = new Set(localStockMovements.map(s => s.id));
-
-  const backupSMIds = new Set((parsed.stockMovements || []).map(s => s.id));
-
-  // Index local stock movements by product ID to adjust restored stock accurately
-  const localMovementsByProduct = new Map<string, StockMovement[]>();
-  for (const m of localStockMovements) {
-    if (!localMovementsByProduct.has(m.productId)) {
-      localMovementsByProduct.set(m.productId, []);
-    }
-    localMovementsByProduct.get(m.productId)!.push(m);
-  }
-
-  // Restore Products with extracted image Blobs and Smart Stock Protection
   if (Array.isArray(parsed.products)) {
-    const localProducts = await getAllProducts(db);
-    const localProdIds = new Set(localProducts.map(p => p.id));
+    parsed.products.forEach((rawProd, idx) => {
+      const normalized = normalizeLegacyProduct(rawProd, idx, activeStoreId);
+      if (!normalized) return;
 
-    for (const prod of parsed.products) {
-      if (prod && prod.id && prod.name) {
-        let imageBlob: Blob | undefined = undefined;
-        if (imagesMap.has(prod.id)) {
-          imageBlob = imagesMap.get(prod.id);
+      // Ensure unique product ID
+      let finalId = normalized.id;
+      if (usedProductIds.has(finalId)) {
+        finalId = `${finalId}-${idx}`;
+      }
+      usedProductIds.add(finalId);
+
+      // Ensure unique non-empty barcode to satisfy IndexedDB unique index
+      let finalBarcode = (normalized.barcode || '').trim();
+      if (!finalBarcode || usedBarcodes.has(finalBarcode.toLowerCase())) {
+        const base = finalBarcode || `IMP-${idx + 1}`;
+        let suffix = 1;
+        let candidate = finalBarcode ? `${base}-${suffix}` : `2000${String(idx + 1).padStart(8, '0')}`;
+        while (usedBarcodes.has(candidate.toLowerCase())) {
+          suffix++;
+          candidate = `${base}-${suffix}`;
+        }
+        finalBarcode = candidate;
+        barcodesAdjusted++;
+      }
+      usedBarcodes.add(finalBarcode.toLowerCase());
+
+      // Ensure product's category exists so filters never hide imported products
+      if (normalized.categoryId && !categoryMap.has(normalized.categoryId)) {
+        const readableName = normalized.categoryId
+          .replace(/^cat[-_]/i, '')
+          .replace(/[-_]/g, ' ')
+          .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
+        categoryMap.set(normalized.categoryId, {
+          id: normalized.categoryId,
+          name: readableName,
+          storeId: activeStoreId,
+        });
+      }
+
+      // Resolve product image (ZIP imagesMap or inline base64 data URL)
+      let imageValue: Blob | string | undefined = undefined;
+      if (imagesMap.has(normalized.id)) {
+        imageValue = imagesMap.get(normalized.id);
+        imagesRestored++;
+      } else if (typeof normalized.image === 'string' && normalized.image.startsWith('data:')) {
+        try {
+          imageValue = base64ToBlob(normalized.image);
           imagesRestored++;
-        } else if (typeof prod.image === 'string' && prod.image.startsWith('data:')) {
-          try {
-            imageBlob = base64ToBlob(prod.image);
-            imagesRestored++;
-          } catch (e) {
-            // ignore
-          }
+        } catch {
+          imageValue = normalized.image;
         }
-
-        // SMART INVENTORY ALIGNMENT:
-        // Find any local stock movements (e.g. sales, returns, restocks) that are NOT present in the backup.
-        // These represent the sales/events that occurred after the backup was taken (even if the product was deleted locally).
-        // We apply their quantity changes to the backup stock level to get the correct current stock!
-        const pMovements = localMovementsByProduct.get(prod.id) || [];
-        const newMovements = pMovements.filter(m => !backupSMIds.has(m.id));
-        const localAdjustment = newMovements.reduce((sum, m) => sum + m.quantityChange, 0);
-        let finalStock = prod.stock + localAdjustment;
-        if (finalStock < 0) finalStock = 0;
-
-        const existsLocally = localProdIds.has(prod.id);
-        if (existsLocally) {
-          productsUpdated++;
-        } else {
-          productsAdded++;
-        }
-
-        const productToSave: Product = {
-          ...prod,
-          stock: finalStock,
-          image: imageBlob || prod.image,
-          syncStatus: 'synced',
-        };
-        await saveProduct(productToSave, db);
+      } else if (normalized.image instanceof Blob) {
+        imageValue = normalized.image;
+        imagesRestored++;
       }
-    }
+
+      productsToWrite.push({
+        ...normalized,
+        id: finalId,
+        barcode: finalBarcode,
+        image: imageValue,
+        storeId: activeStoreId,
+        syncStatus: 'synced',
+      });
+    });
   }
 
-  // Restore Transactions (Merge: Add if not exists)
+  // Write Categories & Products
+  const categoriesToWrite = Array.from(categoryMap.values());
+  categoriesAdded = await putBatchToStore(db, 'categories', categoriesToWrite);
+  productsAdded = await putBatchToStore(db, 'products', productsToWrite);
+
+  // 3. Transactions (normalize & assign activeStoreId)
   if (Array.isArray(parsed.transactions)) {
-    for (const tx of parsed.transactions) {
-      if (tx && tx.id && !localTxIds.has(tx.id)) {
-        await new Promise<void>((resolve, reject) => {
-          const idbTx = db.transaction('transactions', 'readwrite');
-          const store = idbTx.objectStore('transactions');
-          const req = store.put({ ...tx, syncStatus: 'synced' });
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-        transactionsAdded++;
-      }
-    }
+    const txsToWrite = parsed.transactions
+      .map((t, idx) => normalizeLegacyTransaction(t, idx, activeStoreId))
+      .filter((t): t is Transaction => t !== null)
+      .map((t) => ({ ...t, storeId: activeStoreId, syncStatus: 'synced' as const }));
+    transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
   }
 
-  // Restore Stock Movements (Merge: Add if not exists)
+  // 4. Stock Movements (normalize & assign activeStoreId)
   if (Array.isArray(parsed.stockMovements)) {
-    for (const sm of parsed.stockMovements) {
-      if (sm && sm.id && !localSMIds.has(sm.id)) {
-        await new Promise<void>((resolve, reject) => {
-          const idbTx = db.transaction('stock_movements', 'readwrite');
-          const store = idbTx.objectStore('stock_movements');
-          const req = store.put({ ...sm, syncStatus: 'synced' });
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-        stockMovementsAdded++;
-      }
-    }
+    const movementsToWrite = parsed.stockMovements
+      .map((m, idx) => normalizeLegacyStockMovement(m, idx, activeStoreId))
+      .filter((m): m is StockMovement => m !== null)
+      .map((m) => ({ ...m, storeId: activeStoreId, syncStatus: 'synced' as const }));
+    stockMovementsAdded = await putBatchToStore(db, 'stock_movements', movementsToWrite);
   }
 
-  // Restore Customers (Merge: Add if not exists)
+  // 5. Customers (normalize & assign activeStoreId)
   if (Array.isArray(parsed.customers)) {
-    const localCusts = await getAllCustomers();
-    const localCustIds = new Set(localCusts.map(c => c.id));
-    for (const cust of parsed.customers) {
-      if (cust && cust.id && !localCustIds.has(cust.id)) {
-        await saveCustomer(cust, db);
-        customersAdded++;
-      }
-    }
+    const customersToWrite = parsed.customers
+      .map((c, idx) => normalizeLegacyCustomer(c, idx, activeStoreId))
+      .filter((c): c is Customer => c !== null)
+      .map((c) => ({ ...c, storeId: activeStoreId }));
+    customersAdded = await putBatchToStore(db, 'customers', customersToWrite);
   }
 
-  // Restore Cashiers (Merge: Add if not exists)
+  // 6. Cashiers (normalize & assign activeStoreId)
   if (Array.isArray(parsed.cashiers)) {
-    const localCashiers = await getAllCashiers(db);
-    const localCashierIds = new Set(localCashiers.map(c => c.id));
-    for (const cashier of parsed.cashiers) {
-      if (cashier && cashier.id && !localCashierIds.has(cashier.id)) {
-        await saveCashier(cashier, db);
-        cashiersAdded++;
-      }
-    }
+    const cashiersToWrite = parsed.cashiers
+      .map((c, idx) => normalizeLegacyCashier(c, idx, activeStoreId))
+      .filter((c): c is Cashier => c !== null)
+      .map((c) => ({ ...c, storeId: activeStoreId }));
+    cashiersAdded = await putBatchToStore(db, 'cashiers', cashiersToWrite);
   }
 
-  // Restore Product History Logs (Merge: Add if not exists)
+  // 7. Product History Logs (normalize & assign activeStoreId)
   if (Array.isArray(parsed.productHistory)) {
-    const localHistory = await getAllProductHistory();
-    const localHistIds = new Set(localHistory.map(h => h.id));
-    for (const log of parsed.productHistory) {
-      if (log && log.id && !localHistIds.has(log.id)) {
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction('product_history', 'readwrite');
-          const store = tx.objectStore('product_history');
-          const req = store.put(log);
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-        historyAdded++;
-      }
-    }
+    const historyToWrite = parsed.productHistory
+      .map((h, idx) => normalizeLegacyHistory(h, idx, activeStoreId))
+      .filter((h): h is any => h !== null)
+      .map((h) => ({ ...h, storeId: activeStoreId }));
+    productHistoryAdded = await putBatchToStore(db, 'product_history', historyToWrite);
   }
 
-  // Restore Reset Requests (Merge: Add if not exists)
+  // 8. Reset Requests (normalize & assign activeStoreId)
   if (Array.isArray(parsed.resetRequests)) {
-    const localResetRequests = await getAllResetRequests(db);
-    const localReqIds = new Set(localResetRequests.map(r => r.id));
-    for (const req of parsed.resetRequests) {
-      if (req && req.id && !localReqIds.has(req.id)) {
-        await saveResetRequest(req);
-        resetRequestsAdded++;
-      }
-    }
+    const requestsToWrite = parsed.resetRequests
+      .map((r, idx) => normalizeLegacyResetRequest(r, idx, activeStoreId))
+      .filter((r): r is any => r !== null)
+      .map((r) => ({ ...r, storeId: activeStoreId }));
+    resetRequestsAdded = await putBatchToStore(db, 'reset_requests', requestsToWrite);
   }
 
-  // Restore Settings while strictly preserving receiving device's local Admin PIN & Recovery credentials
+  // 9. Restore Settings while strictly preserving local activeStoreId, Admin PIN & Recovery credentials
   if (parsed.settings) {
     const safeSettingsToSave: Settings = {
+      ...currentSettings,
       ...parsed.settings,
-      adminPin: currentSettings.adminPin || parsed.settings.adminPin || '',
+      storeId: activeStoreId,
+      storeName: currentSettings.storeName || parsed.settings.storeName || 'Mini POS',
+      ownerName: currentSettings.ownerName || parsed.settings.ownerName || 'Store Owner',
+      adminPin: currentSettings.adminPin || '',
       adminPinHash: currentSettings.adminPinHash,
       adminPinSalt: currentSettings.adminPinSalt,
       recoveryCodeHash: currentSettings.recoveryCodeHash,
@@ -1057,23 +1398,26 @@ export async function executeFullRestore(
       recoveryToken: currentSettings.recoveryToken,
       failedRecoveryAttempts: currentSettings.failedRecoveryAttempts,
       recoveryLockoutUntil: currentSettings.recoveryLockoutUntil,
-      isSetup: currentSettings.isSetup !== undefined ? currentSettings.isSetup : true,
+      isSetup: true,
     };
-    await saveSettings(safeSettingsToSave, db);
+    await saveSettings(safeSettingsToSave, activeStoreId, db);
   }
 
   return {
     success: true,
-    message: `Merge Restore completed! Merged ${productsAdded} new products, updated ${productsUpdated} existing products (aligned with actual sales), merged ${transactionsAdded} sales, and restored ${imagesRestored} product images. All other business logs were fully preserved.`,
+    message: `Full restore completed! Loaded ${productsAdded} products, ${categoriesAdded} categories, ${transactionsAdded} sales records, ${customersAdded} customers, ${cashiersAdded} cashiers, ${stockMovementsAdded} stock movements, and ${productHistoryAdded} history logs into your active store account.`,
     summary: {
       productsAdded,
-      productsUpdated,
+      productsUpdated: 0,
       categoriesAdded,
       transactionsAdded,
       transactionsSkipped: 0,
       stockMovementsAdded,
       customersAdded,
       cashiersAdded,
+      productHistoryAdded,
+      resetRequestsAdded,
+      barcodesAdjusted,
       imagesRestored,
     },
   };

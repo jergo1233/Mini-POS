@@ -233,6 +233,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [importPin, setImportPin] = useState('');
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [importSuccess, setImportSuccess] = useState<{
+    message: string;
+    summary: {
+      productsAdded: number;
+      categoriesAdded: number;
+      transactionsAdded: number;
+      customersAdded: number;
+      cashiersAdded: number;
+      stockMovementsAdded: number;
+      productHistoryAdded?: number;
+      barcodesAdjusted?: number;
+      imagesRestored: number;
+    };
+  } | null>(null);
 
   // Clear Data Warning Modal states
   const [showClearWarningModal, setShowClearWarningModal] = useState(false);
@@ -247,13 +261,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showPinModal, setShowPinModal] = useState(false);
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
 
-  // Load current DB stats and last backup date
+  // Load current DB stats and last backup date for active store account
   const loadStats = async () => {
+    const activeStoreId = settings.storeId || 'store-main';
     try {
       const [prods, cats, txs, custs] = await Promise.all([
-        getAllProducts(),
+        getAllProducts(activeStoreId),
         getAllCategories(),
-        getAllTransactions(),
+        getAllTransactions(activeStoreId),
         getAllCustomers()
       ]);
       setDbStats({
@@ -278,7 +293,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     loadStats();
-  }, []);
+  }, [settings.storeId]);
 
   useEffect(() => {
     const handleBeforeInstall = (e: Event) => {
@@ -522,35 +537,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  // 2. Select file to Inspect & Import ZIP
+  // 2. Select file to Inspect & Import ZIP / Legacy JSON
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    
+
+    const activeStoreId = settings.storeId || 'store-main';
     setImportFileName(file.name);
     setImportError(null);
+    setImportSuccess(null);
     setImporting(true);
 
     try {
-      const inspection = await inspectZipFile(file);
+      const inspection = await inspectZipFile(file, activeStoreId);
       if (!inspection.valid) {
-        alert(inspection.error || 'Invalid ZIP file structure.');
+        setPendingZipInspection(null);
+        setImportError(inspection.error || 'Invalid backup file structure.');
+        setExportSuccessMessage(null);
+        setShowImportModal(true);
         return;
       }
 
       setPendingZipInspection(inspection);
       setImportPin('');
+      setImportError(null);
       setShowImportModal(true);
     } catch (err) {
-      console.error('ZIP inspection error:', err);
-      alert('Failed to read ZIP file. Make sure it is a valid POS backup.');
+      console.error('Backup inspection error:', err);
+      setPendingZipInspection(null);
+      setImportError('Failed to read backup file. Make sure it is a valid POS JSON or ZIP backup.');
+      setShowImportModal(true);
     } finally {
       setImporting(false);
       e.target.value = ''; // reset file input
     }
   };
 
-  // 3. Confirm and Execute ZIP Import
+  // 3. Confirm and Execute Full Replace / Transfer Import
   const handleConfirmImport = async () => {
     if (!pendingZipInspection) return;
 
@@ -560,13 +583,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
+    const activeStoreId = settings.storeId || 'store-main';
     try {
       setImporting(true);
       setImportError(null);
 
       let result;
       if (pendingZipInspection.exportType === 'full_backup' || pendingZipInspection.exportType === 'legacy_json') {
-        result = await executeFullRestore(pendingZipInspection);
+        result = await executeFullRestore(pendingZipInspection, true, activeStoreId);
       } else if (pendingZipInspection.exportType === 'products_transfer') {
         result = await executeProductsOnlyImport(pendingZipInspection);
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
@@ -578,12 +602,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (result.success) {
         await loadStats();
         onRefresh();
+        setImportSuccess({
+          message: result.message,
+          summary: {
+            productsAdded: result.summary.productsAdded,
+            categoriesAdded: result.summary.categoriesAdded,
+            transactionsAdded: result.summary.transactionsAdded,
+            customersAdded: result.summary.customersAdded,
+            cashiersAdded: result.summary.cashiersAdded,
+            stockMovementsAdded: result.summary.stockMovementsAdded,
+            productHistoryAdded: result.summary.productHistoryAdded,
+            barcodesAdjusted: result.summary.barcodesAdjusted,
+            imagesRestored: result.summary.imagesRestored,
+          },
+        });
 
         setTimeout(() => {
-          alert(result.message);
-          setShowImportModal(false);
           window.location.reload();
-        }, 800);
+        }, 1800);
       }
     } catch (err) {
       console.error('Import execution error:', err);
@@ -1520,129 +1556,213 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Modal: Import Preview and Restore Confirmation */}
-      {showImportModal && pendingZipInspection && (
+      {showImportModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl dark:bg-slate-900 border border-slate-200 dark:border-slate-800 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2">
-                <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600">
-                  <FileJson className="w-5 h-5" />
+                <div className={`p-2 rounded-xl ${importSuccess ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600' : pendingZipInspection ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600' : 'bg-red-50 dark:bg-red-950/50 text-red-600'}`}>
+                  {importSuccess ? <CheckCircle2 className="w-5 h-5" /> : pendingZipInspection ? <FileJson className="w-5 h-5" /> : <AlertTriangle className="w-5 h-5" />}
                 </div>
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">Import Database Backup</h3>
-                  <p className="text-xs text-slate-500">{importFileName}</p>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {importSuccess ? 'Restore Complete' : pendingZipInspection ? 'Import Database Backup' : 'Invalid Backup File'}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate max-w-[320px]">{importFileName}</p>
                 </div>
               </div>
             </div>
 
-            <div className="mt-4 space-y-4">
-              {/* File Content Preview */}
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-4 border border-slate-200 dark:border-slate-700/60 space-y-3">
-                <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                  Backup Content Summary
-                </div>
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div className="text-slate-500">Store Name:</div>
-                  <div className="font-semibold text-slate-900 dark:text-white truncate">
-                    {pendingZipInspection.storeName || 'Mini POS'}
+            {importSuccess ? (
+              <div className="mt-4 space-y-4">
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 p-4 border border-emerald-200 dark:border-emerald-900/60 space-y-3">
+                  <p className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                    All backup data has been assigned to your active store account. Refreshing page...
+                  </p>
+                  <div className="grid grid-cols-2 gap-2 text-xs text-emerald-900 dark:text-emerald-200">
+                    <div>Products: <strong>{importSuccess.summary.productsAdded}</strong></div>
+                    <div>Categories: <strong>{importSuccess.summary.categoriesAdded}</strong></div>
+                    <div>Sales Records: <strong>{importSuccess.summary.transactionsAdded}</strong></div>
+                    <div>Customers: <strong>{importSuccess.summary.customersAdded}</strong></div>
+                    <div>Cashiers: <strong>{importSuccess.summary.cashiersAdded}</strong></div>
+                    <div>Stock Movements: <strong>{importSuccess.summary.stockMovementsAdded}</strong></div>
+                    <div>History Logs: <strong>{importSuccess.summary.productHistoryAdded || 0}</strong></div>
+                    <div>Images: <strong>{importSuccess.summary.imagesRestored}</strong></div>
                   </div>
-
-                  <div className="text-slate-500">Backup Date:</div>
-                  <div className="font-semibold text-slate-900 dark:text-white">
-                    {pendingZipInspection.exportedAt ? new Date(pendingZipInspection.exportedAt).toLocaleDateString() : 'Unknown'}
-                  </div>
-
-                  <div className="text-slate-500">Import Type:</div>
-                  <div className="font-bold text-indigo-600 dark:text-indigo-400 uppercase">
-                    {pendingZipInspection.exportType.replace('_', ' ')}
-                  </div>
-
-                  <div className="text-slate-500">Products:</div>
-                  <div className="font-semibold text-blue-600 dark:text-blue-400">
-                    {pendingZipInspection.counts.productsToAdd + pendingZipInspection.counts.productsToUpdate} items
-                  </div>
-
-                  <div className="text-slate-500">Categories:</div>
-                  <div className="font-semibold text-slate-900 dark:text-white">
-                    {pendingZipInspection.counts.categoriesToAdd} categories
-                  </div>
-
-                  {pendingZipInspection.exportType !== 'products_transfer' && (
-                    <>
-                      <div className="text-slate-500">Sales Transactions:</div>
-                      <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                        {pendingZipInspection.counts.transactionsToAdd} records
-                      </div>
-                    </>
+                  {(importSuccess.summary.barcodesAdjusted || 0) > 0 && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      Note: {importSuccess.summary.barcodesAdjusted} missing/duplicate barcode(s) were automatically given unique codes to prevent import conflicts.
+                    </p>
                   )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 transition flex items-center justify-center gap-2"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Reload Page Now
+                </button>
+              </div>
+            ) : !pendingZipInspection ? (
+              <div className="mt-4 space-y-4">
+                <div className="flex items-start gap-2 p-3.5 rounded-xl bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300 text-xs border border-red-200 dark:border-red-900">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{importError || 'Could not read backup file.'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowImportModal(false);
+                    setImportError(null);
+                  }}
+                  className="w-full rounded-xl bg-slate-100 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 transition"
+                >
+                  Close
+                </button>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-4">
+                {/* File Content Preview */}
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-4 border border-slate-200 dark:border-slate-700/60 space-y-3">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    Backup Content Summary
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="text-slate-500">Source Store:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white truncate">
+                      {pendingZipInspection.storeName || 'Mini POS'}
+                    </div>
 
-                  <div className="text-slate-500">Images:</div>
-                  <div className="font-semibold text-slate-900 dark:text-white">
-                    {pendingZipInspection.counts.imagesCount} photos
+                    <div className="text-slate-500">Target Account:</div>
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                      {settings.storeName || settings.storeId || 'Current Store'}
+                    </div>
+
+                    <div className="text-slate-500">Backup Date:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.exportedAt ? new Date(pendingZipInspection.exportedAt).toLocaleDateString() : 'Unknown'}
+                    </div>
+
+                    <div className="text-slate-500">Import Type:</div>
+                    <div className="font-bold text-indigo-600 dark:text-indigo-400 uppercase">
+                      {pendingZipInspection.exportType.replace('_', ' ')}
+                    </div>
+
+                    <div className="text-slate-500">Products:</div>
+                    <div className="font-semibold text-blue-600 dark:text-blue-400">
+                      {pendingZipInspection.counts.productsToAdd + pendingZipInspection.counts.productsToUpdate} items
+                    </div>
+
+                    <div className="text-slate-500">Categories:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.categoriesToAdd} categories
+                    </div>
+
+                    {pendingZipInspection.exportType !== 'products_transfer' && (
+                      <>
+                        <div className="text-slate-500">Sales Transactions:</div>
+                        <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                          {pendingZipInspection.counts.transactionsToAdd} records
+                        </div>
+                      </>
+                    )}
+
+                    <div className="text-slate-500">Stock Movements:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.stockMovementsToAdd} entries
+                    </div>
+
+                    <div className="text-slate-500">Customers:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.customersToAdd} records
+                    </div>
+
+                    <div className="text-slate-500">Cashiers:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.cashiersToAdd} accounts
+                    </div>
+
+                    <div className="text-slate-500">History Logs:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.productHistoryToAdd || 0} logs
+                    </div>
+
+                    <div className="text-slate-500">Images:</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {pendingZipInspection.counts.imagesCount} photos
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Import Rules Notice */}
-              <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/60 text-[11px] text-blue-800 dark:text-blue-300 space-y-1">
-                <p className="font-bold uppercase tracking-wider">Import Rules:</p>
-                {pendingZipInspection.exportType === 'products_transfer' ? (
-                  <p>• Updates product prices & info but <strong>PROTECTS</strong> your local stock inventory levels.</p>
-                ) : pendingZipInspection.exportType === 'sales_transfer' ? (
-                  <p>• Merges sales records without duplicating existing transactions.</p>
-                ) : (
-                  <p>• <strong>FULL RESTORE:</strong> Replaces entire business dataset. Local Admin PIN credentials will be strictly preserved.</p>
-                )}
-              </div>
-
-              {/* Security PIN Authorization */}
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Authorize with Admin PIN:
-                </label>
-                <input
-                  type="password"
-                  maxLength={6}
-                  value={importPin}
-                  onChange={(e) => setImportPin(e.target.value)}
-                  placeholder="••••"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-white font-mono text-center tracking-widest"
-                />
-              </div>
-
-              {importError && (
-                <div className="flex items-center gap-2 p-3 rounded-xl bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300 text-xs border border-red-200 dark:border-red-900">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>{importError}</span>
-                </div>
-              )}
-
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowImportModal(false)}
-                  disabled={importing}
-                  className="flex-1 rounded-xl bg-slate-100 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 transition"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmImport}
-                  disabled={importing || !importPin}
-                  className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 shadow-md shadow-emerald-600/20 transition disabled:opacity-50 flex items-center justify-center gap-2"
-                >
-                  {importing ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      Restoring Data...
-                    </>
+                {/* Import Rules Notice */}
+                <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/60 text-[11px] text-blue-800 dark:text-blue-300 space-y-1">
+                  <p className="font-bold uppercase tracking-wider">Import Rules:</p>
+                  {pendingZipInspection.exportType === 'products_transfer' ? (
+                    <p>• Updates product prices & info but <strong>PROTECTS</strong> your local stock inventory levels.</p>
+                  ) : pendingZipInspection.exportType === 'sales_transfer' ? (
+                    <p>• Merges sales records without duplicating existing transactions.</p>
                   ) : (
-                    'Confirm & Restore'
+                    <>
+                      <p>• <strong>FULL REPLACE:</strong> Replaces all current business data with this backup.</p>
+                      <p>• All imported records are transferred to your <strong>active store account</strong> so they appear in every sidebar menu.</p>
+                      <p>• Your local Admin PIN, recovery keys, and active login session will be preserved.</p>
+                    </>
                   )}
-                </button>
+                </div>
+
+                {/* Security PIN Authorization */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Authorize with Admin PIN:
+                  </label>
+                  <input
+                    type="password"
+                    maxLength={6}
+                    value={importPin}
+                    onChange={(e) => setImportPin(e.target.value)}
+                    placeholder="••••"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-white font-mono text-center tracking-widest"
+                  />
+                </div>
+
+                {importError && (
+                  <div className="flex items-center gap-2 p-3 rounded-xl bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300 text-xs border border-red-200 dark:border-red-900">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{importError}</span>
+                  </div>
+                )}
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowImportModal(false);
+                      setImportError(null);
+                    }}
+                    disabled={importing}
+                    className="flex-1 rounded-xl bg-slate-100 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 transition"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmImport}
+                    disabled={importing || !importPin}
+                    className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 shadow-md shadow-emerald-600/20 transition disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {importing ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Restoring Data...
+                      </>
+                    ) : (
+                      'Confirm & Restore'
+                    )}
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       )}
