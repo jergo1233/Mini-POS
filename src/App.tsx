@@ -23,6 +23,8 @@ import {
   getAppState,
   saveAppState,
   removeAppState,
+  saveAccessLog,
+  getDeviceIdentifier,
 } from './db/indexedDB';
 import { Sidebar, TabType } from './components/Sidebar';
 import { MobileNav } from './components/MobileNav';
@@ -37,6 +39,9 @@ import { CustomersView } from './components/CustomersView';
 import { SettingsView } from './components/SettingsView';
 import { CashierManagementView } from './components/CashierManagementView';
 import { BackupTransferView } from './components/BackupTransferView';
+import { AccessAuditView } from './components/AccessAuditView';
+import { CashierLeaderboardView } from './components/CashierLeaderboardView';
+import { QRExportImportModal } from './components/QRExportImportModal';
 import { AnimatedBackground } from './components/AnimatedBackground';
 import { LoginScreen, AuthSession } from './components/LoginScreen';
 import { AutoLockModal } from './components/AutoLockModal';
@@ -187,6 +192,16 @@ export default function App() {
     await saveAppState('active_session', session);
     await removeAppState('terminal_locked');
 
+    await saveAccessLog({
+      log_id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      cashier_id: session.name || 'User',
+      role: session.role,
+      action: 'LOGIN',
+      device_id: getDeviceIdentifier(),
+      timestamp: new Date().toISOString(),
+      storeId: session.storeId || settings?.storeId || 'store-main',
+    });
+
     // Role-based initial tab
     if (session.role === 'cashier') {
       setCurrentTab('pos');
@@ -198,6 +213,18 @@ export default function App() {
   const handleLogout = async () => {
     if (!window.confirm('Are you sure you want to sign out?')) return;
     
+    if (currentSession) {
+      await saveAccessLog({
+        log_id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        cashier_id: currentSession.name || 'User',
+        role: currentSession.role,
+        action: 'LOGOUT',
+        device_id: getDeviceIdentifier(),
+        timestamp: new Date().toISOString(),
+        storeId: currentSession.storeId || settings?.storeId || 'store-main',
+      });
+    }
+
     setCurrentSession(null);
     setIsLocked(false);
     await removeAppState('active_session');
@@ -421,6 +448,26 @@ export default function App() {
               onRefresh={loadData}
               userRole={currentSession.role}
             />
+          )}
+
+          {currentTab === 'qr-transfer' && (
+            <div className="space-y-6">
+              <QRExportImportModal
+                settings={settings}
+                userRole={currentSession.role}
+                userName={currentSession.name}
+                onClose={() => setCurrentTab('dashboard')}
+                onRefreshData={loadData}
+              />
+            </div>
+          )}
+
+          {currentTab === 'access-audit' && (
+            <AccessAuditView settings={settings} />
+          )}
+
+          {currentTab === 'cashier-leaderboard' && (
+            <CashierLeaderboardView settings={settings} onRefreshData={loadData} />
           )}
         </div>
       </main>

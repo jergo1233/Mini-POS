@@ -16,7 +16,9 @@ import {
   Lock,
   LogOut,
   ShieldCheck,
-  KeyRound
+  KeyRound,
+  QrCode,
+  Trophy
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -29,6 +31,9 @@ export type TabType =
   | 'reports'
   | 'customers'
   | 'cashiers'
+  | 'qr-transfer'
+  | 'access-audit'
+  | 'cashier-leaderboard'
   | 'backup'
   | 'settings';
 
@@ -65,6 +70,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'inventory' as TabType, label: 'Inventory', icon: Boxes, roles: ['admin'] },
     { id: 'reports' as TabType, label: 'Reports', icon: BarChart3, roles: ['admin'] },
     { id: 'cashiers' as TabType, label: 'Cashier Access', icon: UserCheck, roles: ['admin'], badge: pendingResetRequestsCount },
+    { id: 'qr-transfer' as TabType, label: 'QR Sync & Transfer', icon: QrCode, roles: ['admin', 'cashier'] },
+    { id: 'access-audit' as TabType, label: 'Access Audit', icon: ShieldCheck, roles: ['admin'] },
+    { id: 'cashier-leaderboard' as TabType, label: 'Leaderboard & Badges', icon: Trophy, roles: ['admin'] },
     { id: 'customers' as TabType, label: 'Customers', icon: Users, roles: ['admin', 'cashier'] },
     { id: 'backup' as TabType, label: 'Backup & Transfer', icon: Download, roles: ['admin'] },
     { id: 'settings' as TabType, label: 'Settings', icon: SettingsIcon, roles: ['admin'] },
