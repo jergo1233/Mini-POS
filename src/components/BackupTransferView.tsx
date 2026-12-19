@@ -35,6 +35,7 @@ import {
   exportSalesTransferZip,
   inspectZipFile,
   executeFullRestore,
+  executeFullMerge,
   executeProductsOnlyImport,
   executeSalesTransferImport,
   ZipInspection,
@@ -72,6 +73,8 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
   const [pendingZipInspection, setPendingZipInspection] = useState<ZipInspection | null>(null);
   const [importFileName, setImportFileName] = useState('');
   const [importPin, setImportPin] = useState('');
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [overwriteStockOnMerge, setOverwriteStockOnMerge] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<{
@@ -194,6 +197,8 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
 
       setPendingZipInspection(inspection);
       setImportPin('');
+      setImportMode('merge');
+      setOverwriteStockOnMerge(false);
       setImportError(null);
       setShowImportModal(true);
     } catch (err) {
@@ -222,9 +227,21 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
 
       let result;
       if (pendingZipInspection.exportType === 'full_backup' || (pendingZipInspection.exportType as any) === 'legacy_json') {
-        result = await executeFullRestore(pendingZipInspection, true, resolvedStoreId);
+        if (importMode === 'merge') {
+          result = await executeFullMerge(pendingZipInspection, {
+            createSafetyBackup: true,
+            targetStoreId: resolvedStoreId,
+            overwriteStock: overwriteStockOnMerge,
+          });
+        } else {
+          result = await executeFullRestore(pendingZipInspection, true, resolvedStoreId);
+        }
       } else if (pendingZipInspection.exportType === 'products_transfer') {
-        result = await executeProductsOnlyImport(pendingZipInspection, resolvedStoreId);
+        result = await executeProductsOnlyImport(
+          pendingZipInspection,
+          resolvedStoreId,
+          overwriteStockOnMerge
+        );
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
         result = await executeSalesTransferImport(pendingZipInspection, resolvedStoreId);
       } else {
@@ -243,9 +260,10 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
           summary: {
             productsAdded: result.summary.productsAdded + result.summary.productsUpdated,
             categoriesAdded: result.summary.categoriesAdded,
-            transactionsAdded: result.summary.transactionsAdded,
-            customersAdded: result.summary.customersAdded,
-            cashiersAdded: result.summary.cashiersAdded,
+            transactionsAdded:
+              result.summary.transactionsAdded + (result.summary.transactionsUpdated || 0),
+            customersAdded: result.summary.customersAdded + (result.summary.customersUpdated || 0),
+            cashiersAdded: result.summary.cashiersAdded + (result.summary.cashiersUpdated || 0),
             stockMovementsAdded: result.summary.stockMovementsAdded,
             productHistoryAdded: result.summary.productHistoryAdded,
             barcodesAdjusted: result.summary.barcodesAdjusted,
@@ -584,12 +602,80 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
                   </div>
                 </div>
 
+                {/* Import Mode Selector (Full Backup / Legacy JSON) */}
+                {(pendingZipInspection.exportType === 'full_backup' ||
+                  pendingZipInspection.exportType === 'legacy_json') && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                      Choose Import Mode:
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('merge')}
+                        className={`rounded-xl border p-2.5 text-left transition cursor-pointer ${
+                          importMode === 'merge'
+                            ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 ring-1 ring-emerald-500'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/40 text-slate-600 dark:text-slate-300 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Merge &amp; Overwrite</div>
+                        <div className="text-[10px] opacity-80 mt-0.5 leading-snug">
+                          Keep existing data, add new, update matching
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('replace')}
+                        className={`rounded-xl border p-2.5 text-left transition cursor-pointer ${
+                          importMode === 'replace'
+                            ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ring-1 ring-amber-500'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/40 text-slate-600 dark:text-slate-300 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Full Replace</div>
+                        <div className="text-[10px] opacity-80 mt-0.5 leading-snug">
+                          Replace active store data only
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Overwrite Stock Option (Merge & Products Transfer) */}
+                {(pendingZipInspection.exportType === 'products_transfer' ||
+                  ((pendingZipInspection.exportType === 'full_backup' ||
+                    pendingZipInspection.exportType === 'legacy_json') &&
+                    importMode === 'merge')) && (
+                  <label className="flex items-start gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 px-3 py-2.5 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={overwriteStockOnMerge}
+                      onChange={(e) => setOverwriteStockOnMerge(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <span className="leading-snug">
+                      <strong>Overwrite stock quantities</strong> on matching products (unchecked keeps your current local stock counts).
+                    </span>
+                  </label>
+                )}
+
                 <div className="p-3.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 text-[11px] text-indigo-800 dark:text-indigo-300 leading-relaxed space-y-1">
                   <p className="font-bold uppercase mb-1">Import Rules:</p>
                   {pendingZipInspection.exportType === 'products_transfer' ? (
-                    <p>• Updates product prices/names but <strong>PROTECTS</strong> your local stock levels.</p>
+                    <p>
+                      • Updates matching products &amp; adds new ones.{' '}
+                      {overwriteStockOnMerge
+                        ? 'Stock quantities will be overwritten from the file.'
+                        : 'Your local stock levels are PROTECTED.'}
+                    </p>
                   ) : pendingZipInspection.exportType === 'sales_transfer' ? (
                     <p>• Merges sales and customers without duplicating existing records.</p>
+                  ) : importMode === 'merge' ? (
+                    <>
+                      <p>• <strong>MERGE &amp; OVERWRITE:</strong> Keeps all existing records in this store, adds new items, and updates matching records with the backup.</p>
+                      <p>• Other branches/store accounts, Admin PIN, and login session are safely preserved.</p>
+                    </>
                   ) : (
                     <>
                       <p>• <strong>FULL REPLACE (ACTIVE STORE ONLY):</strong> Replaces only this active store account&apos;s data with this backup.</p>
