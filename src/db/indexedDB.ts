@@ -6,7 +6,7 @@
  */
 
 const DB_NAME = 'MiniUniversalPOS';
-const DB_VERSION = 5;
+const DB_VERSION = 8;
 
 export interface StoreAccount {
   id: string; // e.g. 'store-main', 'store-1728320400000'
@@ -225,72 +225,116 @@ export const DEFAULT_CASHIERS: Cashier[] = [];
 
 export const DEFAULT_PRODUCTS: Omit<Product, 'createdAt' | 'updatedAt'>[] = [];
 
+const REQUIRED_STORES = [
+  'products',
+  'categories',
+  'transactions',
+  'customers',
+  'users',
+  'settings',
+  'product_history',
+  'cashiers',
+  'stock_movements',
+  'reset_requests',
+] as const;
+
+function ensureObjectStores(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains('products')) {
+    const productStore = db.createObjectStore('products', { keyPath: 'id' });
+    productStore.createIndex('barcode', 'barcode', { unique: true });
+    productStore.createIndex('sku', 'sku', { unique: false });
+    productStore.createIndex('categoryId', 'categoryId', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains('categories')) {
+    db.createObjectStore('categories', { keyPath: 'id' });
+  }
+
+  if (!db.objectStoreNames.contains('transactions')) {
+    const txStore = db.createObjectStore('transactions', { keyPath: 'id' });
+    txStore.createIndex('date', 'date', { unique: false });
+    txStore.createIndex('syncStatus', 'syncStatus', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains('customers')) {
+    db.createObjectStore('customers', { keyPath: 'id' });
+  }
+
+  if (!db.objectStoreNames.contains('users')) {
+    db.createObjectStore('users', { keyPath: 'id' });
+  }
+
+  if (!db.objectStoreNames.contains('settings')) {
+    db.createObjectStore('settings', { keyPath: 'key' });
+  }
+
+  if (!db.objectStoreNames.contains('product_history')) {
+    const histStore = db.createObjectStore('product_history', { keyPath: 'id' });
+    histStore.createIndex('timestamp', 'timestamp', { unique: false });
+    histStore.createIndex('productId', 'productId', { unique: false });
+    histStore.createIndex('action', 'action', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains('cashiers')) {
+    const cashierStore = db.createObjectStore('cashiers', { keyPath: 'id' });
+    cashierStore.createIndex('name', 'name', { unique: false });
+    cashierStore.createIndex('active', 'active', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains('stock_movements')) {
+    const smStore = db.createObjectStore('stock_movements', { keyPath: 'id' });
+    smStore.createIndex('timestamp', 'timestamp', { unique: false });
+    smStore.createIndex('productId', 'productId', { unique: false });
+    smStore.createIndex('syncStatus', 'syncStatus', { unique: false });
+    smStore.createIndex('type', 'type', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains('reset_requests')) {
+    const reqStore = db.createObjectStore('reset_requests', { keyPath: 'id' });
+    reqStore.createIndex('status', 'status', { unique: false });
+    reqStore.createIndex('syncStatus', 'syncStatus', { unique: false });
+    reqStore.createIndex('requestedAt', 'requestedAt', { unique: false });
+  }
+}
+
 export function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
-    request.onerror = () => reject(request.error);
+    request.onerror = () => {
+      const err = request.error;
+      if (err && err.name === 'VersionError') {
+        // Browser already holds a higher DB version (e.g. from an earlier schema).
+        // Open at its existing version without wiping data, and ensure required stores exist.
+        const fallbackReq = indexedDB.open(DB_NAME);
+        fallbackReq.onerror = () => reject(fallbackReq.error || err);
+        fallbackReq.onsuccess = () => {
+          const existingDb = fallbackReq.result;
+          const missingStore = REQUIRED_STORES.some(
+            (name) => !existingDb.objectStoreNames.contains(name)
+          );
+          if (!missingStore) {
+            resolve(existingDb);
+            return;
+          }
+          const nextVersion = existingDb.version + 1;
+          existingDb.close();
+          const upgradeReq = indexedDB.open(DB_NAME, nextVersion);
+          upgradeReq.onerror = () => reject(upgradeReq.error);
+          upgradeReq.onsuccess = () => resolve(upgradeReq.result);
+          upgradeReq.onupgradeneeded = (event) => {
+            ensureObjectStores((event.target as IDBOpenDBRequest).result);
+          };
+        };
+        return;
+      }
+      reject(err);
+    };
+
     request.onsuccess = () => resolve(request.result);
 
     request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-
-      if (!db.objectStoreNames.contains('products')) {
-        const productStore = db.createObjectStore('products', { keyPath: 'id' });
-        productStore.createIndex('barcode', 'barcode', { unique: true });
-        productStore.createIndex('sku', 'sku', { unique: false });
-        productStore.createIndex('categoryId', 'categoryId', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('categories')) {
-        db.createObjectStore('categories', { keyPath: 'id' });
-      }
-
-      if (!db.objectStoreNames.contains('transactions')) {
-        const txStore = db.createObjectStore('transactions', { keyPath: 'id' });
-        txStore.createIndex('date', 'date', { unique: false });
-        txStore.createIndex('syncStatus', 'syncStatus', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('customers')) {
-        db.createObjectStore('customers', { keyPath: 'id' });
-      }
-
-      if (!db.objectStoreNames.contains('users')) {
-        db.createObjectStore('users', { keyPath: 'id' });
-      }
-
-      if (!db.objectStoreNames.contains('settings')) {
-        db.createObjectStore('settings', { keyPath: 'key' });
-      }
-
-      if (!db.objectStoreNames.contains('product_history')) {
-        const histStore = db.createObjectStore('product_history', { keyPath: 'id' });
-        histStore.createIndex('timestamp', 'timestamp', { unique: false });
-        histStore.createIndex('productId', 'productId', { unique: false });
-        histStore.createIndex('action', 'action', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('cashiers')) {
-        const cashierStore = db.createObjectStore('cashiers', { keyPath: 'id' });
-        cashierStore.createIndex('name', 'name', { unique: false });
-        cashierStore.createIndex('active', 'active', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('stock_movements')) {
-        const smStore = db.createObjectStore('stock_movements', { keyPath: 'id' });
-        smStore.createIndex('timestamp', 'timestamp', { unique: false });
-        smStore.createIndex('productId', 'productId', { unique: false });
-        smStore.createIndex('syncStatus', 'syncStatus', { unique: false });
-        smStore.createIndex('type', 'type', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('reset_requests')) {
-        const reqStore = db.createObjectStore('reset_requests', { keyPath: 'id' });
-        reqStore.createIndex('status', 'status', { unique: false });
-        reqStore.createIndex('syncStatus', 'syncStatus', { unique: false });
-        reqStore.createIndex('requestedAt', 'requestedAt', { unique: false });
-      }
+      ensureObjectStores((event.target as IDBOpenDBRequest).result);
     };
   });
 }
@@ -597,6 +641,21 @@ export async function saveTransaction(transaction: Transaction): Promise<void> {
   });
 }
 
+export async function getTransaction(id: string, dbInstance?: IDBDatabase): Promise<Transaction | undefined> {
+  const db = dbInstance || (await openDB());
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction('transactions', 'readonly');
+      const store = tx.objectStore('transactions');
+      const request = store.get(id);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    } catch (e) {
+      resolve(undefined);
+    }
+  });
+}
+
 /**
  * Process a refund for a transaction.
  * 1. Mark transaction as refunded.
@@ -607,15 +666,18 @@ export async function processRefund(
   transactionId: string,
   user: string,
   role: 'admin' | 'cashier'
-): Promise<void> {
+): Promise<Transaction> {
   const db = await openDB();
   
-  // 1. Get the transaction
-  const txs = await getAllTransactions();
-  const transaction = txs.find(t => t.id === transactionId);
+  // 1. Get the transaction directly by ID or via all transactions
+  let transaction = await getTransaction(transactionId, db);
+  if (!transaction) {
+    const txs = await getAllTransactions(db);
+    transaction = txs.find(t => t.id === transactionId);
+  }
 
   if (!transaction) throw new Error('Transaction not found');
-  if (transaction.status === 'refunded') throw new Error('Transaction already refunded');
+  if (transaction.status === 'refunded') throw new Error('Transaction is already marked as refunded');
 
   // 2. Mark as refunded
   const updatedTx: Transaction = { 
@@ -633,45 +695,54 @@ export async function processRefund(
   });
 
   // 3. Return items to stock and log movements
-  for (const item of transaction.items) {
-    const product = await getProduct(item.productId, db);
-    if (product) {
-      const stockBefore = product.stock;
-      const stockAfter = stockBefore + item.quantity;
-      
-      const updatedProduct: Product = {
-        ...product,
-        stock: stockAfter,
-        updatedAt: new Date().toISOString(),
-        syncStatus: 'pending'
-      };
-      await saveProduct(updatedProduct, db);
+  if (Array.isArray(transaction.items)) {
+    for (const item of transaction.items) {
+      if (!item.productId) continue;
+      const product = await getProduct(item.productId, db);
+      if (product) {
+        const stockBefore = typeof product.stock === 'number' ? product.stock : 0;
+        const stockAfter = stockBefore + (Number(item.quantity) || 1);
+        
+        const updatedProduct: Product = {
+          ...product,
+          stock: stockAfter,
+          updatedAt: new Date().toISOString(),
+          syncStatus: 'pending'
+        };
+        await saveProduct(updatedProduct, db);
 
-      const movementId = `sm-refund-${transaction.id}-${item.productId}-${Math.random().toString(36).slice(2, 6)}`;
-      const movement: StockMovement = {
-        id: movementId,
-        productId: item.productId,
-        productName: item.name,
-        quantityChange: item.quantity,
-        type: 'return',
-        user,
-        role,
-        timestamp: new Date().toISOString(),
-        syncStatus: 'pending',
-        referenceId: transaction.receiptNo,
-        stockBefore,
-        stockAfter,
-      };
-      
-      await new Promise<void>((resolve, reject) => {
-        const moveTx = db.transaction('stock_movements', 'readwrite');
-        const store = moveTx.objectStore('stock_movements');
-        const req = store.put(movement);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-      });
+        const movementId = `sm-refund-${transaction.id}-${item.productId}-${Math.random().toString(36).slice(2, 6)}`;
+        const movement: StockMovement = {
+          id: movementId,
+          productId: item.productId,
+          productName: item.name,
+          quantityChange: Number(item.quantity) || 1,
+          type: 'return',
+          user: user || 'Staff',
+          role: role || 'cashier',
+          timestamp: new Date().toISOString(),
+          syncStatus: 'pending',
+          referenceId: transaction.receiptNo,
+          stockBefore,
+          stockAfter,
+        };
+        
+        await new Promise<void>((resolve) => {
+          try {
+            const moveTx = db.transaction('stock_movements', 'readwrite');
+            const store = moveTx.objectStore('stock_movements');
+            const req = store.put(movement);
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+      }
     }
   }
+
+  return updatedTx;
 }
 
 // --- Stock Movements ---
