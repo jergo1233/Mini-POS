@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
 import {
   X,
   QrCode,
@@ -229,15 +228,12 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
       const payloadType = pendingParsedPayload.payload_type || (pendingParsedPayload.transactions ? 'receipt_sync' : 'catalog_sync');
 
       if (payloadType === 'catalog_sync') {
-        // Catalog & Revocation Sync
         const incomingProducts: Product[] = pendingParsedPayload.products || [];
         const incomingRevoked: string[] = pendingParsedPayload.revokedCashiers || [];
 
-        // Save revoked cashiers to localStorage
         const storeKey = `revoked_cashiers_${settings?.storeId || 'store-main'}`;
         localStorage.setItem(storeKey, JSON.stringify(incomingRevoked));
 
-        // Update local products
         let updatedCount = 0;
         for (const prod of incomingProducts) {
           await saveProduct(prod);
@@ -249,7 +245,6 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
           revokedCount: incomingRevoked.length,
         });
       } else {
-        // Receipt & Access Logs Sync
         let insertedCount = 0;
         let duplicateCount = 0;
         let conflictCount = 0;
@@ -325,9 +320,9 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
     }
   };
 
-  return createPortal(
-    <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-in fade-in">
-      <div className="w-full max-w-xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+  return (
+    <div className="space-y-6 pb-20 md:pb-6">
+      <div className="w-full max-w-2xl mx-auto rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden flex flex-col">
         
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800">
@@ -402,7 +397,7 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
         </div>
 
         {/* Body content */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        <div className="p-6 space-y-5">
           {activeTab === 'export' ? (
             <div className="space-y-4 text-center">
               <div className="flex items-center justify-between">
@@ -544,16 +539,6 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
           )}
         </div>
 
-        {/* Footer */}
-        <div className="px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex justify-end">
-          <button
-            onClick={onClose}
-            className="px-5 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 text-xs font-bold text-slate-700 dark:text-slate-200 transition cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-
       </div>
 
       {/* Confirmation Modal before committing import */}
@@ -632,7 +617,6 @@ export const QRExportImportModal: React.FC<QRExportImportModalProps> = ({
           </div>
         </div>
       )}
-    </div>,
-    document.body
+    </div>
   );
 };
