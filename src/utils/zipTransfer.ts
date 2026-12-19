@@ -340,6 +340,7 @@ export async function exportSalesTransferZip(): Promise<void> {
   const transactions = await getAllTransactions();
   const stockMovements = await getAllStockMovements(db);
   const customers = await getAllCustomers();
+  const history = await getAllProductHistory();
 
   const zip = new JSZip();
 
@@ -361,6 +362,7 @@ export async function exportSalesTransferZip(): Promise<void> {
   zip.file('transactions.json', JSON.stringify(transactions, null, 2));
   zip.file('stock_movements.json', JSON.stringify(stockMovements, null, 2));
   zip.file('customers.json', JSON.stringify(customers, null, 2));
+  zip.file('product_history.json', JSON.stringify(history, null, 2));
 
   const zipContent = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
   const dateStr = new Date().toISOString().slice(0, 10);
@@ -869,6 +871,24 @@ export async function executeSalesTransferImport(
         storeId: targetStoreId || cust.storeId || 'store-main',
       }, db);
       customersAdded++;
+    }
+  }
+
+  // Merge Product History Logs
+  const zipHistory = inspection.parsedData.productHistory || [];
+  if (Array.isArray(zipHistory) && zipHistory.length > 0) {
+    const localHistory = await getAllProductHistory();
+    const localHistIds = new Set(localHistory.map((h) => h.id));
+    for (const log of zipHistory) {
+      if (log && log.id && !localHistIds.has(log.id)) {
+        await new Promise<void>((resolve, reject) => {
+          const idbTx = db.transaction('product_history', 'readwrite');
+          const store = idbTx.objectStore('product_history');
+          const req = store.put(log);
+          req.onsuccess = () => resolve();
+          req.onerror = () => reject(req.error);
+        });
+      }
     }
   }
 

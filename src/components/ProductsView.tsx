@@ -152,7 +152,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
   useEffect(() => {
     loadHistory();
-  }, []);
+  }, [products]);
 
   const filteredProducts = products.filter(p => {
     const matchesCat = selectedCategoryId === 'all' || p.categoryId === selectedCategoryId;
@@ -167,11 +167,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const filteredHistory = historyLogs.filter(log => {
     const matchesAction = historyFilter === 'all' || log.action === historyFilter;
     const q = historySearch.toLowerCase();
-    const matchesQ =
-      log.productName.toLowerCase().includes(q) ||
-      log.barcode.toLowerCase().includes(q) ||
-      log.sku.toLowerCase().includes(q) ||
-      log.details.toLowerCase().includes(q);
+    const pName = (log.productName || '').toLowerCase();
+    const pBarcode = (log.barcode || '').toLowerCase();
+    const pSku = (log.sku || '').toLowerCase();
+    const pDetails = (log.details || '').toLowerCase();
+    const matchesQ = !q || pName.includes(q) || pBarcode.includes(q) || pSku.includes(q) || pDetails.includes(q);
     return matchesAction && matchesQ;
   });
 

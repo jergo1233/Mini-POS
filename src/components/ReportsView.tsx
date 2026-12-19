@@ -35,9 +35,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
 
   // Filter transactions based on timeFilter, selectedCashier, and customDate
   const now = new Date();
+  const todayStr = now.toISOString().split('T')[0];
+
   const filteredTransactions = transactions.filter(t => {
+    if (!t || !t.date) return false;
     const txDate = new Date(t.date);
-    const todayStr = now.toISOString().split('T')[0];
+    const txDateStr = (t.date || '').slice(0, 10);
 
     // Check cashier match
     const cName = t.cashier || settings.ownerName || 'Admin / Owner';
@@ -47,40 +50,43 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
 
     // Check custom date if chosen
     if (customDate) {
-      return t.date.startsWith(customDate);
+      return txDateStr === customDate;
     }
 
     if (timeFilter === 'today') {
-      return t.date.startsWith(todayStr);
+      return txDateStr === todayStr;
     } else if (timeFilter === '7days') {
       const sevenDaysAgo = new Date();
       sevenDaysAgo.setDate(now.getDate() - 7);
-      return txDate >= sevenDaysAgo;
+      return !isNaN(txDate.getTime()) && txDate >= sevenDaysAgo;
     } else if (timeFilter === 'month') {
-      return txDate.getMonth() === now.getMonth() && txDate.getFullYear() === now.getFullYear();
+      return !isNaN(txDate.getTime()) && txDate.getMonth() === now.getMonth() && txDate.getFullYear() === now.getFullYear();
     } else if (timeFilter === 'year') {
-      return txDate.getFullYear() === now.getFullYear();
+      return !isNaN(txDate.getTime()) && txDate.getFullYear() === now.getFullYear();
     }
     return true; // 'all'
   });
 
   // Calculations on filtered transactions
-  const totalRevenue = filteredTransactions.reduce((sum, t) => sum + t.total, 0);
+  const activeTransactions = filteredTransactions.filter(t => t.status !== 'refunded');
+  const refundedTransactions = filteredTransactions.filter(t => t.status === 'refunded');
+  const totalRevenue = activeTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
+  const totalRefunded = refundedTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
   const totalTransactions = filteredTransactions.length;
 
-  const todayStr = now.toISOString().split('T')[0];
-  const todayTransactions = filteredTransactions.filter(t => t.date.startsWith(todayStr));
-  const todayRevenue = todayTransactions.reduce((sum, t) => sum + t.total, 0);
+  const todayTransactions = activeTransactions.filter(t => (t.date || '').startsWith(todayStr));
+  const todayRevenue = todayTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
 
-  // Best selling products from filtered transactions
+  // Best selling products from filtered active transactions
   const productSalesMap: { [name: string]: { qty: number; revenue: number } } = {};
-  filteredTransactions.forEach(tx => {
-    tx.items.forEach(item => {
+  activeTransactions.forEach(tx => {
+    (tx.items || []).forEach(item => {
+      if (!item || !item.name) return;
       if (!productSalesMap[item.name]) {
         productSalesMap[item.name] = { qty: 0, revenue: 0 };
       }
-      productSalesMap[item.name].qty += item.quantity;
-      productSalesMap[item.name].revenue += item.subtotal;
+      productSalesMap[item.name].qty += item.quantity || 0;
+      productSalesMap[item.name].revenue += item.subtotal || 0;
     });
   });
 
@@ -90,14 +96,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
 
   // Cashier Performance Grouping & Rating calculations
   const cashierSalesMap: { [name: string]: { qty: number; revenue: number; txCount: number } } = {};
-  filteredTransactions.forEach(tx => {
+  activeTransactions.forEach(tx => {
     const cashierName = tx.cashier || settings.ownerName || 'Admin / Owner';
     if (!cashierSalesMap[cashierName]) {
       cashierSalesMap[cashierName] = { qty: 0, revenue: 0, txCount: 0 };
     }
-    const qty = tx.items?.reduce((sum, item) => sum + item.quantity, 0) || 0;
+    const qty = (tx.items || []).reduce((sum, item) => sum + (item.quantity || 0), 0);
     cashierSalesMap[cashierName].qty += qty;
-    cashierSalesMap[cashierName].revenue += tx.total;
+    cashierSalesMap[cashierName].revenue += (tx.total || 0);
     cashierSalesMap[cashierName].txCount += 1;
   });
 
