@@ -1478,38 +1478,113 @@ export async function executeSalesTransferImport(
   });
   customersAdded = await putBatchToStore(db, 'customers', custsToWrite);
 
-  // Merge Sales Transactions strictly scoped to activeStoreId
+  // Merge Sales Transactions strictly scoped to activeStoreId & deduct sold stock for new sales
   const allLocalTxs = await getRecordsFromStore(db, 'transactions');
-  const thisBranchTxIds = new Set(
-    allLocalTxs.filter((t) => belongsToStore(t, activeStoreId)).map((t) => t.id)
-  );
+  const thisBranchTxs = allLocalTxs.filter((t) => belongsToStore(t, activeStoreId)) as Transaction[];
+  const thisBranchTxIds = new Set(thisBranchTxs.map((t) => t.id));
   const otherBranchTxIds = new Set(
     allLocalTxs.filter((t) => !belongsToStore(t, activeStoreId)).map((t) => t.id)
   );
+  const thisBranchTxById = new Map(thisBranchTxs.map((t) => [t.id, t]));
+  const txSignature = (t: Transaction) =>
+    `${(t.receiptNo || '').trim().toLowerCase()}|${(t.date || '').slice(0, 10)}|${Number(t.total || 0).toFixed(2)}`;
+  const thisBranchTxBySig = new Map(
+    thisBranchTxs
+      .filter((t) => t.receiptNo && t.date)
+      .map((t) => [txSignature(t), t])
+  );
+
+  // Build product lookup for activeStoreId so newly merged sales deduct stock cleanly
+  const allLocalProds = await getRecordsFromStore(db, 'products');
+  const thisBranchProds = allLocalProds.filter((p) => belongsToStore(p, activeStoreId)) as Product[];
+  const prodById = new Map(thisBranchProds.map((p) => [p.id, { ...p }]));
+  const prodByName = new Map(
+    thisBranchProds
+      .filter((p) => p.name)
+      .map((p) => [normalizeProductNameKey(p.name), prodById.get(p.id)!])
+  );
+  const modifiedProdIds = new Set<string>();
+  const resolveLocalProduct = (item: { productId?: string; name?: string }) => {
+    if (item.productId) {
+      const scoped = makeScopedId(item.productId, activeStoreId);
+      const found = prodById.get(item.productId) || prodById.get(scoped);
+      if (found) return found;
+    }
+    const nKey = normalizeProductNameKey(item.name);
+    return nKey ? prodByName.get(nKey) : undefined;
+  };
+
   const txsToWrite: Transaction[] = [];
 
   zipTxs.forEach((rawTx, idx) => {
     const tx = normalizeLegacyTransaction(rawTx, idx, activeStoreId);
     if (!tx) return;
     const scopedId = makeScopedId(tx.id, activeStoreId);
-    if (thisBranchTxIds.has(tx.id) || thisBranchTxIds.has(scopedId)) {
+    const existing =
+      thisBranchTxById.get(tx.id) ||
+      thisBranchTxById.get(scopedId) ||
+      (tx.receiptNo && tx.date ? thisBranchTxBySig.get(txSignature(tx)) : undefined);
+
+    if (existing) {
+      // Never revert a refunded transaction back to completed; apply new refunds to stock
+      if (existing.status !== 'refunded' && tx.status === 'refunded') {
+        const refundedTx: Transaction = {
+          ...existing,
+          status: 'refunded',
+          storeId: activeStoreId,
+          syncStatus: 'synced',
+        };
+        txsToWrite.push(refundedTx);
+        thisBranchTxById.set(existing.id, refundedTx);
+        (existing.items || []).forEach((item) => {
+          const prod = resolveLocalProduct(item);
+          if (prod) {
+            prod.stock = (prod.stock || 0) + (Number(item.quantity) || 0);
+            prod.updatedAt = new Date().toISOString();
+            modifiedProdIds.add(prod.id);
+          }
+        });
+      }
       transactionsSkipped++;
       return;
     }
+
     const finalTxId = allocateUniqueId(tx.id, activeStoreId, otherBranchTxIds, thisBranchTxIds);
     const mappedCustomerId =
       tx.customerId && customerIdMap.has(tx.customerId)
         ? customerIdMap.get(tx.customerId)
         : tx.customerId;
-    txsToWrite.push({
+    const mappedItems = (tx.items || []).map((item) => {
+      const prod = resolveLocalProduct(item);
+      if (prod && tx.status !== 'refunded') {
+        prod.stock = Math.max(0, (prod.stock || 0) - (Number(item.quantity) || 0));
+        prod.updatedAt = new Date().toISOString();
+        modifiedProdIds.add(prod.id);
+      }
+      return prod ? { ...item, productId: prod.id } : item;
+    });
+
+    const newTx: Transaction = {
       ...tx,
       id: finalTxId,
       customerId: mappedCustomerId,
+      items: mappedItems,
       storeId: activeStoreId,
       syncStatus: 'synced',
-    });
+    };
+    txsToWrite.push(newTx);
+    thisBranchTxById.set(finalTxId, newTx);
+    if (newTx.receiptNo && newTx.date) {
+      thisBranchTxBySig.set(txSignature(newTx), newTx);
+    }
+    transactionsAdded++;
   });
-  transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
+
+  await putBatchToStore(db, 'transactions', txsToWrite);
+  const productsToUpdate = Array.from(modifiedProdIds)
+    .map((id) => prodById.get(id))
+    .filter((p): p is Product => !!p);
+  const productsUpdated = await putBatchToStore(db, 'products', productsToUpdate);
 
   // Merge Stock Movements strictly scoped to activeStoreId
   const allLocalSMs = await getRecordsFromStore(db, 'stock_movements');
@@ -1535,10 +1610,10 @@ export async function executeSalesTransferImport(
 
   return {
     success: true,
-    message: `Sales Transfer imported successfully! Restored ${transactionsAdded} sales records (${transactionsSkipped} duplicates skipped) and ${stockMovementsAdded} stock movements into your active store account.`,
+    message: `Sales Transfer imported successfully! Added ${transactionsAdded} sales records (${transactionsSkipped} duplicates skipped), updated stock for ${productsUpdated} products, and restored ${stockMovementsAdded} stock movements into your active store account.`,
     summary: {
       productsAdded: 0,
-      productsUpdated: 0,
+      productsUpdated,
       categoriesAdded: 0,
       transactionsAdded,
       transactionsSkipped,
@@ -2091,6 +2166,7 @@ export async function executeFullMerge(
       .filter((p) => p.barcode && p.name)
       .map((p) => [`${getBaseBarcodeKey(p.barcode)}|${normalizeProductNameKey(p.name)}`, p])
   );
+  const preExistingLocalProdIds = new Set(thisBranchProds.map((p) => p.id));
   const usedThisBranchProdIds = new Set(thisBranchProds.map((p) => p.id));
   const usedBarcodes = new Set(
     allProds.filter((p) => p?.barcode).map((p) => String(p.barcode).trim().toLowerCase())
@@ -2301,7 +2377,7 @@ export async function executeFullMerge(
   }
   await putBatchToStore(db, 'customers', custsToWrite);
 
-  // 4. Transactions — merge/overwrite matching transactions (id, scoped id, or receiptNo+date+total), add new ones
+  // 4. Transactions — merge/overwrite matching transactions (protecting refunded status) & sync stock deductions
   const thisBranchTxs = allTxs.filter((t) => belongsToStore(t, activeStoreId)) as Transaction[];
   const otherBranchTxIds = new Set(
     allTxs.filter((t) => !belongsToStore(t, activeStoreId)).map((t) => t.id)
@@ -2315,6 +2391,8 @@ export async function executeFullMerge(
       .map((t) => [txSignature(t), t])
   );
   const usedThisBranchTxIds = new Set(thisBranchTxs.map((t) => t.id));
+  const matchedLocalTxIds = new Set<string>();
+  const stockAdjustments: Array<{ productId?: string; name?: string; delta: number; onlyPreExisting: boolean }> = [];
   const txsToWrite: Transaction[] = [];
 
   if (Array.isArray(parsed.transactions)) {
@@ -2342,10 +2420,25 @@ export async function executeFullMerge(
         : tx.items;
 
       if (existing) {
+        matchedLocalTxIds.add(existing.id);
+        // Never resurrect a refunded transaction back to completed when merging an older backup
+        const finalStatus: 'completed' | 'refunded' =
+          existing.status === 'refunded' || tx.status === 'refunded' ? 'refunded' : 'completed';
+        if (!overwriteStock && existing.status !== 'refunded' && finalStatus === 'refunded') {
+          (mappedItems || []).forEach((item) => {
+            stockAdjustments.push({
+              productId: item.productId,
+              name: item.name,
+              delta: Number(item.quantity) || 0,
+              onlyPreExisting: true,
+            });
+          });
+        }
         const mergedTx: Transaction = {
           ...existing,
           ...tx,
           id: existing.id,
+          status: finalStatus,
           customerId: mappedCustomerId,
           items: mappedItems,
           storeId: activeStoreId,
@@ -2374,11 +2467,80 @@ export async function executeFullMerge(
         if (newTx.receiptNo && newTx.date) {
           thisBranchTxBySig.set(txSignature(newTx), newTx);
         }
+        // When keeping local stock as baseline, deduct newly added backup sales from pre-existing local products
+        if (!overwriteStock && newTx.status !== 'refunded') {
+          (mappedItems || []).forEach((item) => {
+            stockAdjustments.push({
+              productId: item.productId,
+              name: item.name,
+              delta: -(Number(item.quantity) || 0),
+              onlyPreExisting: true,
+            });
+          });
+        }
         transactionsAdded++;
       }
     });
   }
+
+  // When overwriting stock from an old backup, still deduct local-only completed sales missing from that backup
+  if (overwriteStock) {
+    thisBranchTxs.forEach((localTx) => {
+      if (matchedLocalTxIds.has(localTx.id) || localTx.status === 'refunded') return;
+      (localTx.items || []).forEach((item) => {
+        stockAdjustments.push({
+          productId: item.productId,
+          name: item.name,
+          delta: -(Number(item.quantity) || 0),
+          onlyPreExisting: false,
+        });
+      });
+    });
+  }
+
   await putBatchToStore(db, 'transactions', txsToWrite);
+
+  // Apply queued stock deductions/returns cleanly against current deduplicated activeStoreId products
+  let stockAdjustedCount = 0;
+  if (stockAdjustments.length > 0) {
+    const latestAllProds = await getRecordsFromStore(db, 'products');
+    const latestBranchProds = latestAllProds.filter((p) =>
+      belongsToStore(p, activeStoreId)
+    ) as Product[];
+    const latestById = new Map(latestBranchProds.map((p) => [p.id, { ...p }]));
+    const latestByName = new Map(
+      latestBranchProds
+        .filter((p) => p.name)
+        .map((p) => [normalizeProductNameKey(p.name), latestById.get(p.id)!])
+    );
+    const adjustedProdIds = new Set<string>();
+
+    stockAdjustments.forEach((adj) => {
+      if (!adj.delta) return;
+      let targetProd: Product | undefined;
+      if (adj.productId) {
+        targetProd =
+          latestById.get(adj.productId) ||
+          latestById.get(makeScopedId(adj.productId, activeStoreId));
+      }
+      if (!targetProd && adj.name) {
+        targetProd = latestByName.get(normalizeProductNameKey(adj.name));
+      }
+      if (!targetProd) return;
+      if (adj.onlyPreExisting && !preExistingLocalProdIds.has(targetProd.id)) {
+        // Brand-new product imported from the same backup already reflects that backup's sales
+        return;
+      }
+      targetProd.stock = Math.max(0, (targetProd.stock || 0) + adj.delta);
+      targetProd.updatedAt = new Date().toISOString();
+      adjustedProdIds.add(targetProd.id);
+    });
+
+    const prodsToSave = Array.from(adjustedProdIds)
+      .map((id) => latestById.get(id))
+      .filter((p): p is Product => !!p);
+    stockAdjustedCount = await putBatchToStore(db, 'products', prodsToSave);
+  }
 
   // 5. Stock Movements — merge by id/scoped id
   const thisBranchSMs = allSMs.filter((s) => belongsToStore(s, activeStoreId)) as StockMovement[];
@@ -2603,7 +2765,7 @@ export async function executeFullMerge(
 
   return {
     success: true,
-    message: `Merge & Overwrite completed! Added ${productsAdded} new & updated ${productsUpdated} products, added ${transactionsAdded} new & updated ${transactionsUpdated} sales records, added ${customersAdded} new & updated ${customersUpdated} customers, added ${cashiersAdded} new & updated ${cashiersUpdated} cashiers, and added ${stockMovementsAdded} stock movements. Existing records and other branches were kept safely.`,
+    message: `Merge & Overwrite completed! Added ${productsAdded} new & updated ${productsUpdated} products (${stockAdjustedCount} stock counts adjusted from sales/refunds), added ${transactionsAdded} new & updated ${transactionsUpdated} sales records, added ${customersAdded} new & updated ${customersUpdated} customers, added ${cashiersAdded} new & updated ${cashiersUpdated} cashiers, and added ${stockMovementsAdded} stock movements. Existing records and other branches were kept safely.`,
     summary: {
       productsAdded,
       productsUpdated,
