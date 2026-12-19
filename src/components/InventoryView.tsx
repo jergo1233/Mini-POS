@@ -74,10 +74,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const filteredProducts = products.filter((p) => {
     const q = searchQuery.toLowerCase();
-    const matchesQ =
-      p.name.toLowerCase().includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
-      p.barcode.includes(q);
+    const pName = (p.name || '').toLowerCase();
+    const pSku = (p.sku || '').toLowerCase();
+    const pBarcode = (p.barcode || '').toLowerCase();
+    const matchesQ = !q || pName.includes(q) || pSku.includes(q) || pBarcode.includes(q);
     const matchesStock = !filterLowStock || p.stock <= settings.lowStockThreshold;
     return matchesQ && matchesStock;
   });

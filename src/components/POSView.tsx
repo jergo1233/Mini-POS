@@ -182,7 +182,10 @@ export const POSView: React.FC<POSViewProps> = ({
   const filteredProducts = products.filter(p => {
     const matchesCategory = selectedCategoryId === 'all' || p.categoryId === selectedCategoryId;
     const q = searchQuery.toLowerCase();
-    const matchesQuery = p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || p.barcode.includes(q);
+    const pName = (p.name || '').toLowerCase();
+    const pSku = (p.sku || '').toLowerCase();
+    const pBarcode = (p.barcode || '').toLowerCase();
+    const matchesQuery = !q || pName.includes(q) || pSku.includes(q) || pBarcode.includes(q);
     return matchesCategory && matchesQuery;
   });
 
@@ -193,7 +196,7 @@ export const POSView: React.FC<POSViewProps> = ({
 
     // Check exact barcode, SKU, or name match
     const matched = products.find(
-      p => p.barcode.toLowerCase() === q || p.sku.toLowerCase() === q || p.name.toLowerCase() === q
+      p => (p.barcode || '').toLowerCase() === q || (p.sku || '').toLowerCase() === q || (p.name || '').toLowerCase() === q
     );
     if (matched) {
       addToCart(matched);

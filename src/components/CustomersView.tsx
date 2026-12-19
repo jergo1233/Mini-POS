@@ -35,7 +35,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const filteredCustomers = customers.filter(c => {
     const q = searchQuery.toLowerCase();
-    return c.name.toLowerCase().includes(q) || c.contact.toLowerCase().includes(q) || c.address.toLowerCase().includes(q) || (c.description && c.description.toLowerCase().includes(q));
+    const cName = (c.name || '').toLowerCase();
+    const cContact = (c.contact || '').toLowerCase();
+    const cAddress = (c.address || '').toLowerCase();
+    const cDesc = (c.description || '').toLowerCase();
+    return !q || cName.includes(q) || cContact.includes(q) || cAddress.includes(q) || cDesc.includes(q);
   });
 
   const handleSaveCustomer = async (e: React.FormEvent) => {

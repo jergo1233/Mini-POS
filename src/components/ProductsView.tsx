@@ -157,7 +157,10 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const filteredProducts = products.filter(p => {
     const matchesCat = selectedCategoryId === 'all' || p.categoryId === selectedCategoryId;
     const q = searchQuery.toLowerCase();
-    const matchesQ = p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || p.barcode.includes(q);
+    const pName = (p.name || '').toLowerCase();
+    const pSku = (p.sku || '').toLowerCase();
+    const pBarcode = (p.barcode || '').toLowerCase();
+    const matchesQ = !q || pName.includes(q) || pSku.includes(q) || pBarcode.includes(q);
     return matchesCat && matchesQ;
   });
 

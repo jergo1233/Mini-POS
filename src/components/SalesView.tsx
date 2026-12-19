@@ -56,11 +56,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
   const filteredTransactions = roleFilteredTransactions.filter((tx) => {
     const q = searchQuery.toLowerCase();
-    const matchesQ =
-      tx.receiptNo.toLowerCase().includes(q) ||
-      (tx.customerName && tx.customerName.toLowerCase().includes(q)) ||
-      (tx.cashier && tx.cashier.toLowerCase().includes(q));
-    const matchesDate = !dateFilter || tx.date.startsWith(dateFilter);
+    const receiptNo = (tx.receiptNo || '').toLowerCase();
+    const custName = (tx.customerName || '').toLowerCase();
+    const cashierName = (tx.cashier || '').toLowerCase();
+    const matchesQ = !q || receiptNo.includes(q) || custName.includes(q) || cashierName.includes(q);
+    const matchesDate = !dateFilter || (tx.date && tx.date.startsWith(dateFilter));
     const txCashierName = tx.cashier || settings.ownerName || 'Admin / Owner';
     const matchesCashier = cashierFilter === 'all' || txCashierName === cashierFilter;
     return matchesQ && matchesDate && matchesCashier;

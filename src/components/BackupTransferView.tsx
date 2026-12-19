@@ -197,13 +197,14 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
       setImporting(true);
       setImportError(null);
 
+      const activeStoreId = settings.storeId || 'store-main';
       let result;
       if (pendingZipInspection.exportType === 'full_backup' || (pendingZipInspection.exportType as any) === 'legacy_json') {
-        result = await executeFullRestore(pendingZipInspection);
+        result = await executeFullRestore(pendingZipInspection, true, activeStoreId);
       } else if (pendingZipInspection.exportType === 'products_transfer') {
-        result = await executeProductsOnlyImport(pendingZipInspection);
+        result = await executeProductsOnlyImport(pendingZipInspection, activeStoreId);
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
-        result = await executeSalesTransferImport(pendingZipInspection);
+        result = await executeSalesTransferImport(pendingZipInspection, activeStoreId);
       } else {
         throw new Error('Unsupported export type.');
       }
@@ -211,11 +212,9 @@ export const BackupTransferView: React.FC<BackupTransferViewProps> = ({
       if (result.success) {
         await loadStats();
         onRefresh();
-        setTimeout(() => {
-          alert(result.message);
-          setShowImportModal(false);
-          window.location.reload();
-        }, 800);
+        setExportSuccessMessage(result.message);
+        setTimeout(() => setExportSuccessMessage(null), 8000);
+        setShowImportModal(false);
       }
     } catch (err) {
       console.error('Import execution error:', err);
