@@ -31,6 +31,7 @@ import {
   saveCashier,
   saveResetRequest,
   createPreMergeSafetySnapshot,
+  deduplicateStoreProducts,
   saveAppState,
   Product,
   Category,
@@ -1058,6 +1059,14 @@ function belongsToStore(record: any, targetStoreId: string): boolean {
   return targetStoreId === 'store-main';
 }
 
+function normalizeProductNameKey(name: string | undefined): string {
+  return (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function getBaseBarcodeKey(barcode: string | undefined): string {
+  return (barcode || '').trim().toLowerCase().replace(/-\d+$/, '');
+}
+
 function getRecordsFromStore(db: IDBDatabase, storeName: string): Promise<any[]> {
   return new Promise((resolve) => {
     if (!db.objectStoreNames.contains(storeName)) {
@@ -1245,12 +1254,22 @@ export async function executeProductsOnlyImport(
   const thisBranchBarcodeMap = new Map(
     thisBranchProducts
       .filter((p) => p.barcode)
-      .map((p) => [String(p.barcode).toLowerCase(), p as Product])
+      .map((p) => [String(p.barcode).trim().toLowerCase(), p as Product])
+  );
+  const thisBranchNameMap = new Map(
+    thisBranchProducts
+      .filter((p) => p.name)
+      .map((p) => [normalizeProductNameKey(p.name), p as Product])
+  );
+  const thisBranchBaseBarcodeMap = new Map(
+    thisBranchProducts
+      .filter((p) => p.barcode && p.name)
+      .map((p) => [`${getBaseBarcodeKey(p.barcode)}|${normalizeProductNameKey(p.name)}`, p as Product])
   );
   const otherBranchProdIds = new Set(otherBranchProducts.map((p) => p.id));
   const usedThisBranchProdIds = new Set(thisBranchProducts.map((p) => p.id));
   const usedBarcodes = new Set(
-    allLocalProducts.filter((p) => p.barcode).map((p) => String(p.barcode).toLowerCase())
+    allLocalProducts.filter((p) => p.barcode).map((p) => String(p.barcode).trim().toLowerCase())
   );
 
   const productsToWrite: Product[] = [];
@@ -1290,12 +1309,15 @@ export async function executeProductsOnlyImport(
     }
 
     const scopedProdId = makeScopedId(zipProd.id, activeStoreId);
+    const normBarcode = (zipProd.barcode || '').trim().toLowerCase();
+    const normName = normalizeProductNameKey(zipProd.name);
+    const baseBarcodeNameKey = normBarcode && normName ? `${getBaseBarcodeKey(normBarcode)}|${normName}` : '';
     const existingById =
       thisBranchProdIdMap.get(zipProd.id) || thisBranchProdIdMap.get(scopedProdId);
-    const existingByBarcode = zipProd.barcode
-      ? thisBranchBarcodeMap.get(zipProd.barcode.toLowerCase())
-      : undefined;
-    const existing = existingById || existingByBarcode;
+    const existingByBarcode = normBarcode ? thisBranchBarcodeMap.get(normBarcode) : undefined;
+    const existingByBaseBarcode = baseBarcodeNameKey ? thisBranchBaseBarcodeMap.get(baseBarcodeNameKey) : undefined;
+    const existingByName = normName ? thisBranchNameMap.get(normName) : undefined;
+    const existing = existingById || existingByBarcode || existingByBaseBarcode || existingByName;
 
     // Retrieve product image from extracted zip imagesMap if available
     let imageBlob: Blob | string | undefined = undefined;
@@ -1334,6 +1356,12 @@ export async function executeProductsOnlyImport(
       };
       productsToWrite.push(updatedProduct);
       thisBranchProdIdMap.set(existing.id, updatedProduct);
+      if (updatedProduct.barcode) {
+        thisBranchBarcodeMap.set(updatedProduct.barcode.trim().toLowerCase(), updatedProduct);
+      }
+      if (updatedProduct.name) {
+        thisBranchNameMap.set(normalizeProductNameKey(updatedProduct.name), updatedProduct);
+      }
       productsUpdated++;
     } else {
       const finalId = allocateUniqueId(
@@ -1363,13 +1391,18 @@ export async function executeProductsOnlyImport(
       };
       productsToWrite.push(newProduct);
       thisBranchProdIdMap.set(finalId, newProduct);
-      thisBranchBarcodeMap.set(finalBarcode.toLowerCase(), newProduct);
+      thisBranchBarcodeMap.set(finalBarcode.trim().toLowerCase(), newProduct);
+      if (normName) {
+        thisBranchNameMap.set(normName, newProduct);
+        thisBranchBaseBarcodeMap.set(`${getBaseBarcodeKey(finalBarcode)}|${normName}`, newProduct);
+      }
       productsAdded++;
     }
   });
 
   categoriesAdded = await putBatchToStore(db, 'categories', catsToWrite);
   await putBatchToStore(db, 'products', productsToWrite);
+  await deduplicateStoreProducts(activeStoreId, db);
 
   return {
     success: true,
@@ -1637,25 +1670,23 @@ export async function executeFullRestore(
     });
   }
 
-  // 2. Prepare Products (scope colliding IDs, map categoryId, deduplicate barcodes, assign activeStoreId)
+  // 2. Prepare Products (deduplicate inside backup, scope colliding IDs, map categoryId, deduplicate barcodes)
   const usedProductIds = new Set<string>();
   const productIdMap = new Map<string, string>();
-  const productsToWrite: Product[] = [];
+  const restoreProdByName = new Map<string, Product>();
+  const restoreProdByBarcode = new Map<string, Product>();
+  const productsToWriteMap = new Map<string, Product>();
 
   if (Array.isArray(parsed.products)) {
     parsed.products.forEach((rawProd, idx) => {
       const normalized = normalizeLegacyProduct(rawProd, idx, activeStoreId);
       if (!normalized) return;
 
-      const finalId = allocateUniqueId(normalized.id, activeStoreId, otherProdIds, usedProductIds);
-      productIdMap.set(normalized.id, finalId);
-
-      const { barcode: finalBarcode, adjusted } = allocateUniqueBarcode(
-        normalized.barcode,
-        usedBarcodes,
-        idx
-      );
-      if (adjusted) barcodesAdjusted++;
+      const normName = normalizeProductNameKey(normalized.name);
+      const normBarcode = (normalized.barcode || '').trim().toLowerCase();
+      const dupInBackup =
+        (normBarcode ? restoreProdByBarcode.get(normBarcode) : undefined) ||
+        (normName ? restoreProdByName.get(normName) : undefined);
 
       // Ensure product's category exists and uses the branch-scoped categoryId
       let finalCategoryId = normalized.categoryId || '';
@@ -1704,7 +1735,33 @@ export async function executeFullRestore(
         imagesRestored++;
       }
 
-      productsToWrite.push({
+      if (dupInBackup) {
+        productIdMap.set(normalized.id, dupInBackup.id);
+        const merged: Product = {
+          ...dupInBackup,
+          image: dupInBackup.image || imageValue,
+          description: dupInBackup.description || normalized.description,
+          price: dupInBackup.price || normalized.price,
+          cost: dupInBackup.cost || normalized.cost,
+          stock: dupInBackup.stock || normalized.stock,
+        };
+        productsToWriteMap.set(dupInBackup.id, merged);
+        restoreProdByBarcode.set(merged.barcode.trim().toLowerCase(), merged);
+        if (normName) restoreProdByName.set(normName, merged);
+        return;
+      }
+
+      const finalId = allocateUniqueId(normalized.id, activeStoreId, otherProdIds, usedProductIds);
+      productIdMap.set(normalized.id, finalId);
+
+      const { barcode: finalBarcode, adjusted } = allocateUniqueBarcode(
+        normalized.barcode,
+        usedBarcodes,
+        idx
+      );
+      if (adjusted) barcodesAdjusted++;
+
+      const prodObj: Product = {
         ...normalized,
         id: finalId,
         categoryId: finalCategoryId,
@@ -1712,14 +1769,19 @@ export async function executeFullRestore(
         image: imageValue,
         storeId: activeStoreId,
         syncStatus: 'synced',
-      });
+      };
+      productsToWriteMap.set(finalId, prodObj);
+      restoreProdByBarcode.set(finalBarcode.trim().toLowerCase(), prodObj);
+      if (normName) restoreProdByName.set(normName, prodObj);
     });
   }
 
   // Write Categories & Products
   const categoriesToWrite = Array.from(categoriesToWriteMap.values());
+  const productsToWrite = Array.from(productsToWriteMap.values());
   categoriesAdded = await putBatchToStore(db, 'categories', categoriesToWrite);
   productsAdded = await putBatchToStore(db, 'products', productsToWrite);
+  await deduplicateStoreProducts(activeStoreId, db);
 
   // 3. Customers (prepare before transactions so customerId references remap cleanly)
   const usedCustIds = new Set<string>();
@@ -2017,11 +2079,21 @@ export async function executeFullMerge(
   const thisBranchProdByBarcode = new Map(
     thisBranchProds
       .filter((p) => p.barcode)
-      .map((p) => [String(p.barcode).toLowerCase(), p])
+      .map((p) => [String(p.barcode).trim().toLowerCase(), p])
+  );
+  const thisBranchProdByName = new Map(
+    thisBranchProds
+      .filter((p) => p.name)
+      .map((p) => [normalizeProductNameKey(p.name), p])
+  );
+  const thisBranchProdByBaseBarcode = new Map(
+    thisBranchProds
+      .filter((p) => p.barcode && p.name)
+      .map((p) => [`${getBaseBarcodeKey(p.barcode)}|${normalizeProductNameKey(p.name)}`, p])
   );
   const usedThisBranchProdIds = new Set(thisBranchProds.map((p) => p.id));
   const usedBarcodes = new Set(
-    allProds.filter((p) => p?.barcode).map((p) => String(p.barcode).toLowerCase())
+    allProds.filter((p) => p?.barcode).map((p) => String(p.barcode).trim().toLowerCase())
   );
   const productIdMap = new Map<string, string>();
   const productsToWrite: Product[] = [];
@@ -2066,12 +2138,21 @@ export async function executeFullMerge(
       }
 
       const scopedProdId = makeScopedId(normalized.id, activeStoreId);
+      const normBarcode = (normalized.barcode || '').trim().toLowerCase();
+      const normName = normalizeProductNameKey(normalized.name);
+      const baseBarcodeNameKey = normBarcode && normName ? `${getBaseBarcodeKey(normBarcode)}|${normName}` : '';
       const existingById =
         thisBranchProdById.get(normalized.id) || thisBranchProdById.get(scopedProdId);
-      const existingByBarcode = normalized.barcode
-        ? thisBranchProdByBarcode.get(normalized.barcode.toLowerCase())
+      const existingByBarcode = normBarcode
+        ? thisBranchProdByBarcode.get(normBarcode)
         : undefined;
-      const existing = existingById || existingByBarcode;
+      const existingByBaseBarcode = baseBarcodeNameKey
+        ? thisBranchProdByBaseBarcode.get(baseBarcodeNameKey)
+        : undefined;
+      const existingByName = normName
+        ? thisBranchProdByName.get(normName)
+        : undefined;
+      const existing = existingById || existingByBarcode || existingByBaseBarcode || existingByName;
 
       // Resolve product image using ORIGINAL normalized.id
       let imageValue: Blob | string | undefined = undefined;
@@ -2112,6 +2193,12 @@ export async function executeFullMerge(
         };
         productsToWrite.push(mergedProduct);
         thisBranchProdById.set(existing.id, mergedProduct);
+        if (mergedProduct.barcode) {
+          thisBranchProdByBarcode.set(mergedProduct.barcode.trim().toLowerCase(), mergedProduct);
+        }
+        if (mergedProduct.name) {
+          thisBranchProdByName.set(normalizeProductNameKey(mergedProduct.name), mergedProduct);
+        }
         productIdMap.set(normalized.id, existing.id);
         productsUpdated++;
       } else {
@@ -2141,7 +2228,11 @@ export async function executeFullMerge(
         };
         productsToWrite.push(newProduct);
         thisBranchProdById.set(finalId, newProduct);
-        thisBranchProdByBarcode.set(finalBarcode.toLowerCase(), newProduct);
+        thisBranchProdByBarcode.set(finalBarcode.trim().toLowerCase(), newProduct);
+        if (normName) {
+          thisBranchProdByName.set(normName, newProduct);
+          thisBranchProdByBaseBarcode.set(`${getBaseBarcodeKey(finalBarcode)}|${normName}`, newProduct);
+        }
         productIdMap.set(normalized.id, finalId);
         productsAdded++;
       }
@@ -2150,6 +2241,7 @@ export async function executeFullMerge(
 
   await putBatchToStore(db, 'categories', categoriesToWrite);
   await putBatchToStore(db, 'products', productsToWrite);
+  await deduplicateStoreProducts(activeStoreId, db);
 
   // 3. Customers — merge by id, scoped id, or non-empty contact
   const thisBranchCusts = allCusts.filter((c) => belongsToStore(c, activeStoreId)) as Customer[];

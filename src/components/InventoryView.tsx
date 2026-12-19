@@ -25,7 +25,8 @@ import {
   addProductHistoryLog,
   StockMovement,
   getAllStockMovements,
-  addStockMovement
+  addStockMovement,
+  deduplicateStoreProducts,
 } from '../db/indexedDB';
 import * as XLSX from 'xlsx';
 
@@ -58,10 +59,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [adjustModalProduct, setAdjustModalProduct] = useState<Product | null>(null);
   const [adjustQty, setAdjustQty] = useState<number>(10);
   const [adjustType, setAdjustType] = useState<'restock' | 'adjustment'>('restock');
+  const [dedupNotice, setDedupNotice] = useState<string | null>(null);
+  const [deduping, setDeduping] = useState(false);
+
+  const activeStoreId = settings.storeId || 'store-main';
 
   const loadMovements = async () => {
     try {
-      const list = await getAllStockMovements();
+      const list = await getAllStockMovements(activeStoreId);
       setStockMovements(list);
     } catch (err) {
       console.error('Failed loading stock movements:', err);
@@ -70,7 +75,30 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   useEffect(() => {
     loadMovements();
-  }, [products]);
+  }, [products, activeStoreId]);
+
+  const handleCleanDuplicates = async () => {
+    try {
+      setDeduping(true);
+      setDedupNotice(null);
+      const res = await deduplicateStoreProducts(activeStoreId);
+      if (res.duplicatesRemoved > 0) {
+        setDedupNotice(
+          `Cleaned ${res.duplicatesRemoved} duplicate product${res.duplicatesRemoved === 1 ? '' : 's'}. ${res.productsKept} unique products kept.`
+        );
+        onRefresh();
+        await loadMovements();
+      } else {
+        setDedupNotice('No duplicate products found in this store.');
+      }
+      setTimeout(() => setDedupNotice(null), 5000);
+    } catch (err) {
+      console.error('Duplicate cleanup failed:', err);
+      setDedupNotice('Failed to clean duplicates.');
+    } finally {
+      setDeduping(false);
+    }
+  };
 
   const filteredProducts = products.filter((p) => {
     const q = searchQuery.toLowerCase();
@@ -122,6 +150,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         referenceId: `manual-${Date.now()}`,
         stockBefore: product.stock,
         stockAfter: newStock,
+        storeId: activeStoreId,
       });
 
       await addProductHistoryLog({
@@ -137,6 +166,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         stockBefore: product.stock,
         stockAfter: newStock,
         stockAdded: delta > 0 ? delta : undefined,
+        storeId: activeStoreId,
       });
 
       onRefresh();
@@ -217,7 +247,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             Atomic stock tracking, audit movement history, restock & sync verification
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {userRole === 'admin' && activeTab === 'current' && (
+            <button
+              type="button"
+              onClick={handleCleanDuplicates}
+              disabled={deduping}
+              className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-4 h-4 ${deduping ? 'animate-spin' : ''}`} />
+              <span>{deduping ? 'Scanning...' : 'Clean Duplicates'}</span>
+            </button>
+          )}
           {activeTab === 'current' ? (
             <button
               onClick={exportCurrentInventoryExcel}
@@ -237,6 +278,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           )}
         </div>
       </div>
+
+      {dedupNotice && (
+        <div className="rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 px-4 py-3 text-sm font-medium text-blue-800 dark:text-blue-200">
+          {dedupNotice}
+        </div>
+      )}
 
       {/* Tabs Switcher: Current Stock vs Stock Movements */}
       <div className="flex border-b border-slate-200 dark:border-slate-800 gap-4">

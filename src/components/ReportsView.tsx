@@ -72,9 +72,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
   const refundedTransactions = filteredTransactions.filter(t => t.status === 'refunded');
   const totalRevenue = activeTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
   const totalRefunded = refundedTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
-  const totalTransactions = filteredTransactions.length;
+  const totalTransactions = activeTransactions.length;
 
   const todayTransactions = activeTransactions.filter(t => (t.date || '').startsWith(todayStr));
+  const refundedTodayCount = refundedTransactions.filter(t => (t.date || '').startsWith(todayStr)).length;
   const todayRevenue = todayTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
 
   // Best selling products from filtered active transactions
@@ -120,6 +121,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
       { Metric: 'Filter Period', Value: timeFilter.toUpperCase() },
       { Metric: 'Total Revenue', Value: totalRevenue },
       { Metric: 'Total Transactions', Value: totalTransactions },
+      { Metric: 'Refunded Transactions', Value: refundedTransactions.length },
+      { Metric: 'Total Refunded', Value: totalRefunded },
       { Metric: "Today's Revenue", Value: todayRevenue },
       { Metric: "Today's Transactions", Value: todayTransactions.length },
     ];
@@ -315,7 +318,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
           <div className="mt-4 text-2xl font-bold text-slate-900 dark:text-white">
             {totalTransactions}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Completed checkouts in period</div>
+          <div className="mt-1 text-xs text-slate-500">
+            Completed checkouts in period
+            {refundedTransactions.length > 0
+              ? ` • ${refundedTransactions.length} refunded (${settings.currency}${totalRefunded.toFixed(2)})`
+              : ''}
+          </div>
         </div>
 
         <div className="rounded-2xl bg-white dark:bg-slate-900 p-6 border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -330,6 +338,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ transactions, products
           </div>
           <div className="mt-1 text-xs text-emerald-600 font-medium">
             {todayTransactions.length} orders today
+            {refundedTodayCount > 0 ? ` • ${refundedTodayCount} refunded` : ''}
           </div>
         </div>
 

@@ -629,6 +629,7 @@ export async function saveTransaction(transaction: Transaction): Promise<void> {
             referenceId: transaction.receiptNo,
             stockBefore,
             stockAfter,
+            storeId: transaction.storeId || prod.storeId || 'store-main',
           };
           movementStore.put(movement);
         }
@@ -728,6 +729,7 @@ export async function processRefund(
           referenceId: transaction.receiptNo,
           stockBefore,
           stockAfter,
+          storeId: transaction.storeId || product.storeId || 'store-main',
         };
         
         await new Promise<void>((resolve) => {
@@ -749,16 +751,36 @@ export async function processRefund(
 }
 
 // --- Stock Movements ---
-export async function getAllStockMovements(dbInstance?: IDBDatabase): Promise<StockMovement[]> {
+export async function getAllStockMovements(
+  storeIdOrDb?: string | IDBDatabase,
+  dbInstance?: IDBDatabase
+): Promise<StockMovement[]> {
   try {
-    const db = dbInstance || (await openDB());
+    let targetStoreId: string | undefined = undefined;
+    let dbToUse: IDBDatabase | undefined = undefined;
+
+    if (typeof storeIdOrDb === 'string') {
+      targetStoreId = storeIdOrDb;
+      dbToUse = dbInstance;
+    } else if (storeIdOrDb && typeof storeIdOrDb === 'object') {
+      dbToUse = storeIdOrDb as IDBDatabase;
+    } else {
+      dbToUse = dbInstance;
+    }
+
+    const db = dbToUse || (await openDB());
     if (!db.objectStoreNames.contains('stock_movements')) return [];
     return new Promise((resolve) => {
       const tx = db.transaction('stock_movements', 'readonly');
       const store = tx.objectStore('stock_movements');
       const req = store.getAll();
       req.onsuccess = () => {
-        const list = (req.result || []) as StockMovement[];
+        let list = (req.result || []) as StockMovement[];
+        if (targetStoreId) {
+          list = list.filter(
+            (m) => m.storeId === targetStoreId || (!m.storeId && targetStoreId === 'store-main')
+          );
+        }
         list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
         resolve(list);
       };
@@ -1429,7 +1451,7 @@ export async function addProductHistoryLog(
   }
 }
 
-export async function getAllProductHistory(): Promise<ProductHistoryLog[]> {
+export async function getAllProductHistory(targetStoreId?: string): Promise<ProductHistoryLog[]> {
   try {
     const db = await openDB();
     if (!db.objectStoreNames.contains('product_history')) {
@@ -1441,7 +1463,12 @@ export async function getAllProductHistory(): Promise<ProductHistoryLog[]> {
         const store = tx.objectStore('product_history');
         const req = store.getAll();
         req.onsuccess = () => {
-          const results = (req.result || []) as ProductHistoryLog[];
+          let results = (req.result || []) as ProductHistoryLog[];
+          if (targetStoreId) {
+            results = results.filter(
+              (h) => h.storeId === targetStoreId || (!h.storeId && targetStoreId === 'store-main')
+            );
+          }
           results.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
           resolve(results);
         };
@@ -1453,6 +1480,220 @@ export async function getAllProductHistory(): Promise<ProductHistoryLog[]> {
   } catch (err) {
     return [];
   }
+}
+
+/**
+ * Safely deduplicates products strictly within a single store account.
+ * Groups exact duplicates by normalized barcode or normalized product name,
+ * keeps the best record without inflating stock counts, remaps transactions,
+ * stock_movements, and product_history references, and removes duplicate rows.
+ */
+export async function deduplicateStoreProducts(
+  targetStoreId: string,
+  dbInstance?: IDBDatabase
+): Promise<{ duplicatesRemoved: number; productsKept: number }> {
+  const db = dbInstance || (await openDB());
+  const storeProducts = await getAllProducts(targetStoreId, db);
+  if (storeProducts.length <= 1) {
+    return { duplicatesRemoved: 0, productsKept: storeProducts.length };
+  }
+
+  const normName = (name?: string) => (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normBarcode = (code?: string) => (code || '').trim().toLowerCase();
+  const isAdjustedBarcode = (code?: string) => /-\d+$/.test((code || '').trim());
+
+  // Union-Find over product indices for exact same-name or exact same-barcode duplicates
+  const parent = storeProducts.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const firstByName = new Map<string, number>();
+  const firstByBarcode = new Map<string, number>();
+
+  storeProducts.forEach((p, idx) => {
+    const nKey = normName(p.name);
+    if (nKey) {
+      if (firstByName.has(nKey)) {
+        union(firstByName.get(nKey)!, idx);
+      } else {
+        firstByName.set(nKey, idx);
+      }
+    }
+    const bKey = normBarcode(p.barcode);
+    if (bKey) {
+      if (firstByBarcode.has(bKey)) {
+        union(firstByBarcode.get(bKey)!, idx);
+      } else {
+        firstByBarcode.set(bKey, idx);
+      }
+    }
+  });
+
+  const groups = new Map<number, Product[]>();
+  storeProducts.forEach((p, idx) => {
+    const root = find(idx);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root)!.push(p);
+  });
+
+  const dupToKeeperId = new Map<string, string>();
+  const idsToDelete: string[] = [];
+  const keepersToUpdate: Product[] = [];
+
+  groups.forEach((group) => {
+    if (group.length <= 1) return;
+
+    // Sort candidates: prefer non-adjusted barcode, then has image, then latest updatedAt, then stock > 0
+    const sorted = [...group].sort((a, b) => {
+      const aAdj = isAdjustedBarcode(a.barcode) ? 1 : 0;
+      const bAdj = isAdjustedBarcode(b.barcode) ? 1 : 0;
+      if (aAdj !== bAdj) return aAdj - bAdj;
+
+      const aImg = a.image ? 1 : 0;
+      const bImg = b.image ? 1 : 0;
+      if (aImg !== bImg) return bImg - aImg;
+
+      const aTime = new Date(a.updatedAt || a.createdAt || 0).getTime() || 0;
+      const bTime = new Date(b.updatedAt || b.createdAt || 0).getTime() || 0;
+      if (aTime !== bTime) return bTime - aTime;
+
+      return (b.stock || 0) - (a.stock || 0);
+    });
+
+    const keeper = { ...sorted[0] };
+    let changed = false;
+
+    for (let i = 1; i < sorted.length; i++) {
+      const dup = sorted[i];
+      dupToKeeperId.set(dup.id, keeper.id);
+      idsToDelete.push(dup.id);
+
+      if (!keeper.image && dup.image) {
+        keeper.image = dup.image;
+        changed = true;
+      }
+      if (!keeper.description && dup.description) {
+        keeper.description = dup.description;
+        changed = true;
+      }
+      if ((!keeper.price || keeper.price === 0) && dup.price > 0) {
+        keeper.price = dup.price;
+        changed = true;
+      }
+      if ((!keeper.cost || keeper.cost === 0) && (dup.cost || 0) > 0) {
+        keeper.cost = dup.cost;
+        changed = true;
+      }
+      if ((!keeper.stock || keeper.stock === 0) && dup.stock > 0) {
+        keeper.stock = dup.stock;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      keeper.updatedAt = new Date().toISOString();
+      keepersToUpdate.push(keeper);
+    }
+  });
+
+  if (idsToDelete.length === 0) {
+    return { duplicatesRemoved: 0, productsKept: storeProducts.length };
+  }
+
+  // Remap references inside transactions, stock_movements, and product_history within the same store
+  const storesToOpen = ['products', 'transactions', 'stock_movements', 'product_history'].filter(
+    (s) => db.objectStoreNames.contains(s)
+  );
+
+  const readAllSafe = (storeName: string): Promise<any[]> =>
+    new Promise((resolve) => {
+      if (!db.objectStoreNames.contains(storeName)) {
+        resolve([]);
+        return;
+      }
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+
+  const [allTxs, allSMs, allHist] = await Promise.all([
+    readAllSafe('transactions'),
+    readAllSafe('stock_movements'),
+    readAllSafe('product_history'),
+  ]);
+
+  const txUpdates = allTxs.filter((t: any) => {
+    if (!Array.isArray(t?.items)) return false;
+    return t.items.some((item: any) => item?.productId && dupToKeeperId.has(item.productId));
+  });
+  const smUpdates = allSMs.filter(
+    (m: any) => m?.productId && dupToKeeperId.has(m.productId)
+  );
+  const histUpdates = allHist.filter(
+    (h: any) => h?.productId && dupToKeeperId.has(h.productId)
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      const tx = db.transaction(storesToOpen, 'readwrite');
+      const prodStore = tx.objectStore('products');
+
+      for (const keeper of keepersToUpdate) {
+        prodStore.put(keeper);
+      }
+      for (const id of idsToDelete) {
+        prodStore.delete(id);
+      }
+
+      if (txUpdates.length > 0 && db.objectStoreNames.contains('transactions')) {
+        const txStore = tx.objectStore('transactions');
+        for (const t of txUpdates) {
+          txStore.put({
+            ...t,
+            items: t.items.map((item: any) =>
+              item?.productId && dupToKeeperId.has(item.productId)
+                ? { ...item, productId: dupToKeeperId.get(item.productId) }
+                : item
+            ),
+          });
+        }
+      }
+
+      if (smUpdates.length > 0 && db.objectStoreNames.contains('stock_movements')) {
+        const smStore = tx.objectStore('stock_movements');
+        for (const m of smUpdates) {
+          smStore.put({ ...m, productId: dupToKeeperId.get(m.productId) });
+        }
+      }
+
+      if (histUpdates.length > 0 && db.objectStoreNames.contains('product_history')) {
+        const histStore = tx.objectStore('product_history');
+        for (const h of histUpdates) {
+          histStore.put({ ...h, productId: dupToKeeperId.get(h.productId) });
+        }
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Deduplication aborted'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+
+  return {
+    duplicatesRemoved: idsToDelete.length,
+    productsKept: storeProducts.length - idsToDelete.length,
+  };
 }
 
 export async function clearProductHistory(): Promise<void> {

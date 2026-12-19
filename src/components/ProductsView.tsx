@@ -140,10 +140,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const [imageBlob, setImageBlob] = useState<Blob | string | undefined>(undefined);
   const [imagePreview, setImagePreview] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [savingProduct, setSavingProduct] = useState(false);
 
   const loadHistory = async () => {
     try {
-      const logs = await getAllProductHistory();
+      const logs = await getAllProductHistory(settings.storeId || 'store-main');
       setHistoryLogs(logs);
     } catch (e) {
       console.warn('Failed to load history:', e);
@@ -289,6 +290,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         stockAdded: Number(restockQty),
         oldPrice: restockProduct.price,
         newPrice: restockProduct.price,
+        storeId: settings.storeId || restockProduct.storeId || 'store-main',
       });
 
       await loadHistory();
@@ -320,18 +322,21 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingProduct) return;
     setFormError(null);
 
-    const trimmedName = name.trim();
+    const trimmedName = name.trim().replace(/\s+/g, ' ');
     if (!trimmedName) {
       setFormError('Product name is required.');
       document.getElementById('product-name-input')?.focus();
       return;
     }
 
-    // Check duplicate product name (case-insensitive & trimmed to avoid duplicates)
+    // Check duplicate product name (case-insensitive & whitespace-normalized)
     const duplicateProduct = products.find(
-      p => p.id !== editingProduct?.id && p.name.trim().toLowerCase() === trimmedName.toLowerCase()
+      (p) =>
+        p.id !== editingProduct?.id &&
+        (p.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === trimmedName.toLowerCase()
     );
     if (duplicateProduct) {
       setFormError(
@@ -399,6 +404,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     };
 
     try {
+      setSavingProduct(true);
       await saveProduct(newProduct);
 
       // Record Audit Log in IndexedDB
@@ -414,6 +420,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           stockAfter: finalStock,
           stockAdded: finalStock,
           newPrice: finalPrice,
+          storeId: newProduct.storeId,
         });
       } else {
         // EDIT or RESTOCK ACTION LOG
@@ -516,6 +523,8 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     } catch (err) {
       console.error('Save product error:', err);
       alert('Failed to save product.');
+    } finally {
+      setSavingProduct(false);
     }
   };
 
@@ -1705,10 +1714,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                         </button>
                         <button
                           type="submit"
-                          className="flex-1 sm:flex-initial rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-blue-700 shadow-md shadow-blue-500/20 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                          disabled={savingProduct}
+                          className="flex-1 sm:flex-initial rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-blue-700 shadow-md shadow-blue-500/20 transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                         >
                           <Plus className="w-4 h-4" />
-                          <span>Save & Add Another</span>
+                          <span>{savingProduct ? 'Saving...' : 'Save & Add Another'}</span>
                         </button>
                       </div>
                     </>
@@ -1723,9 +1733,10 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       </button>
                       <button
                         type="submit"
-                        className="flex-1 rounded-xl bg-blue-600 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 transition shadow-sm cursor-pointer"
+                        disabled={savingProduct}
+                        className="flex-1 rounded-xl bg-blue-600 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 transition shadow-sm cursor-pointer disabled:opacity-50"
                       >
-                        Save Changes
+                        {savingProduct ? 'Saving...' : 'Save Changes'}
                       </button>
                     </div>
                   )}

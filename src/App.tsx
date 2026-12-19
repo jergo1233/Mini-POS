@@ -12,6 +12,7 @@ import {
   getSettings,
   getAllCashiers,
   getAllResetRequests,
+  deduplicateStoreProducts,
   Product,
   Category,
   Transaction,
@@ -94,6 +95,11 @@ export default function App() {
     try {
       const activeStoreId = overrideStoreId || currentSession?.storeId || 'store-main';
       await seedInitialData();
+      try {
+        await deduplicateStoreProducts(activeStoreId);
+      } catch (dedupErr) {
+        console.debug('Product deduplication skipped:', dedupErr);
+      }
       const [prods, cats, txs, custs, sets, cashList, reqList] = await Promise.all([
         getAllProducts(activeStoreId),
         getAllCategories(),

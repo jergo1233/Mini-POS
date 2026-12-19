@@ -186,13 +186,44 @@ export function useSyncManager(onDataUpdated?: () => void): SyncManagerReturn {
           await saveResetRequest(req);
         }
 
-        // Apply remote products (including stock/price changes from other terminals)
+        // Apply remote products (including stock/price changes from other terminals without duplicating)
         const localProds = await getAllProducts();
         const localProdMap = new Map(localProds.map((p) => [p.id, p]));
+        const localBarcodeMap = new Map(
+          localProds
+            .filter((p) => p.barcode)
+            .map((p) => [String(p.barcode).trim().toLowerCase(), p])
+        );
+        const localNameMap = new Map(
+          localProds
+            .filter((p) => p.name)
+            .map((p) => [p.name.trim().replace(/\s+/g, ' ').toLowerCase(), p])
+        );
         for (const remoteProd of products as Product[]) {
-          const local = localProdMap.get(remoteProd.id);
-          if (!local || (remoteProd.updatedAt && new Date(remoteProd.updatedAt) >= new Date(local.updatedAt)) || local.stock !== remoteProd.stock) {
+          const normBarcode = String(remoteProd.barcode || '').trim().toLowerCase();
+          const normName = String(remoteProd.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+          const local =
+            localProdMap.get(remoteProd.id) ||
+            (normBarcode ? localBarcodeMap.get(normBarcode) : undefined) ||
+            (normName ? localNameMap.get(normName) : undefined);
+          if (!local) {
             await saveProduct({ ...remoteProd, syncStatus: 'synced' });
+            localProdMap.set(remoteProd.id, remoteProd);
+            if (normBarcode) localBarcodeMap.set(normBarcode, remoteProd);
+            if (normName) localNameMap.set(normName, remoteProd);
+          } else if (
+            (remoteProd.updatedAt && new Date(remoteProd.updatedAt) >= new Date(local.updatedAt)) ||
+            local.stock !== remoteProd.stock
+          ) {
+            const merged = {
+              ...local,
+              ...remoteProd,
+              id: local.id,
+              barcode: local.barcode || remoteProd.barcode,
+              syncStatus: 'synced' as const,
+            };
+            await saveProduct(merged);
+            localProdMap.set(local.id, merged);
           }
         }
 

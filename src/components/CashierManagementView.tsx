@@ -346,9 +346,11 @@ export const CashierManagementView: React.FC<CashierManagementViewProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {cashiers.map((cashier) => {
-                // Compute cashier stats
-                const cashierTxs = transactions.filter(t => t.cashier === cashier.name);
-                const totalSales = cashierTxs.reduce((sum, t) => sum + t.total, 0);
+                // Compute cashier stats (excluding refunded orders)
+                const cashierTxs = transactions.filter(
+                  (t) => t.cashier === cashier.name && t.status !== 'refunded'
+                );
+                const totalSales = cashierTxs.reduce((sum, t) => sum + (t.total || 0), 0);
                 const orderCount = cashierTxs.length;
                 const stars = orderCount >= 20 ? '⭐⭐⭐⭐⭐' : orderCount >= 10 ? '⭐⭐⭐⭐' : orderCount >= 5 ? '⭐⭐⭐' : orderCount >= 1 ? '⭐⭐' : '⭐';
 

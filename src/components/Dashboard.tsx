@@ -41,27 +41,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const todayStr = new Date().toISOString().split('T')[0];
 
-  // OVERALL STORE METRICS (Always Store-Wide)
-  const storeTodayTransactions = transactions.filter((t) => t.date.startsWith(todayStr));
-  const storeTodaySales = storeTodayTransactions.reduce((sum, t) => sum + t.total, 0);
-  const storeTotalRevenue = transactions.reduce((sum, t) => sum + t.total, 0);
+  // Active (non-refunded) transactions only for sales & revenue totals
+  const activeTransactions = transactions.filter((t) => t.status !== 'refunded');
+  const refundedTransactions = transactions.filter((t) => t.status === 'refunded');
+  const refundedTodayCount = refundedTransactions.filter((t) => (t.date || '').startsWith(todayStr)).length;
 
-  // CASHIER SPECIFIC METRICS (Separated for Cashier Session)
-  const myTransactions = transactions.filter((t) => t.cashier === userName);
-  const myTodayTransactions = myTransactions.filter((t) => t.date.startsWith(todayStr));
-  const myTodaySales = myTodayTransactions.reduce((sum, t) => sum + t.total, 0);
-  const myTotalSales = myTransactions.reduce((sum, t) => sum + t.total, 0);
+  // OVERALL STORE METRICS (Always Store-Wide, excluding refunded)
+  const storeTodayTransactions = activeTransactions.filter((t) => (t.date || '').startsWith(todayStr));
+  const storeTodaySales = storeTodayTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
+  const storeTotalRevenue = activeTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
+
+  // CASHIER SPECIFIC METRICS (Separated for Cashier Session, excluding refunded)
+  const myTransactions = activeTransactions.filter((t) => t.cashier === userName);
+  const myTodayTransactions = myTransactions.filter((t) => (t.date || '').startsWith(todayStr));
+  const myTodaySales = myTodayTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
+  const myTotalSales = myTransactions.reduce((sum, t) => sum + (t.total || 0), 0);
   const myStarRating = myTransactions.length >= 20 ? '⭐⭐⭐⭐⭐' : myTransactions.length >= 10 ? '⭐⭐⭐⭐' : myTransactions.length >= 5 ? '⭐⭐⭐' : myTransactions.length >= 1 ? '⭐⭐' : '⭐';
 
   const totalProducts = products.length;
   const lowStockProducts = products.filter((p) => p.stock <= settings.lowStockThreshold);
 
-  // Cashier ratings calculations for Dashboard (Admin & Overview)
+  // Cashier ratings calculations for Dashboard (Admin & Overview, excluding refunded)
   const now = new Date();
-  const filteredForRatings = transactions.filter(t => {
+  const filteredForRatings = activeTransactions.filter(t => {
     const txDate = new Date(t.date);
     if (dashboardTimeFilter === 'today') {
-      return t.date.startsWith(todayStr);
+      return (t.date || '').startsWith(todayStr);
     } else if (dashboardTimeFilter === '7days') {
       const sevenDaysAgo = new Date();
       sevenDaysAgo.setDate(now.getDate() - 7);
@@ -135,6 +140,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
           <div className="mt-1 text-xs text-slate-500">
             {storeTodayTransactions.length} store sales receipts today
+            {refundedTodayCount > 0 ? ` • ${refundedTodayCount} refunded` : ''}
           </div>
         </div>
 
@@ -152,7 +158,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
             {storeTotalRevenue.toFixed(2)}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {transactions.length} total store transactions
+            {activeTransactions.length} completed transactions
+            {refundedTransactions.length > 0 ? ` • ${refundedTransactions.length} refunded` : ''}
           </div>
         </div>
 
