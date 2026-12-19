@@ -1771,7 +1771,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                     />
                     <span className="leading-snug">
-                      <strong>Overwrite stock quantities</strong> on matching products (unchecked keeps your current local stock counts).
+                      <strong>Force overwrite stock quantities</strong> from backup (even when unchecked, <em>Merge &amp; Overwrite</em> automatically reconciles sales, refunds, and newer stock counts).
                     </span>
                   </label>
                 )}
@@ -1787,10 +1787,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         : 'Your current local stock levels are PROTECTED.'}
                     </p>
                   ) : pendingZipInspection.exportType === 'sales_transfer' ? (
-                    <p>• Merges sales records without duplicating existing transactions.</p>
+                    <p>• Merges sales records without duplicating existing transactions, and deducts newly imported sales from local stock.</p>
                   ) : importMode === 'merge' ? (
                     <>
-                      <p>• <strong>MERGE &amp; OVERWRITE:</strong> Keeps all existing records in this store, adds new items, and updates matching records with the backup.</p>
+                      <p>• <strong>MERGE &amp; OVERWRITE:</strong> Keeps all existing records in this store, adds new items, updates matching records, and automatically reconciles stock counts from sales/refunds without double-deducting.</p>
                       <p>• Other branches/store accounts, Admin PIN, and login session are safely preserved.</p>
                     </>
                   ) : (

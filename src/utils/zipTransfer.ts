@@ -1339,6 +1339,8 @@ export async function executeProductsOnlyImport(
     }
 
     if (existing) {
+      const nextStock = overwriteStock ? (zipProd.stock ?? existing.stock) : existing.stock;
+      const stockChanged = nextStock !== existing.stock;
       const updatedProduct: Product = {
         ...existing,
         name: zipProd.name,
@@ -1349,9 +1351,9 @@ export async function executeProductsOnlyImport(
         categoryId: finalCategoryId || existing.categoryId,
         description: zipProd.description || existing.description,
         image: imageBlob || existing.image,
-        stock: overwriteStock ? (zipProd.stock ?? existing.stock) : existing.stock,
+        stock: nextStock,
         storeId: activeStoreId,
-        updatedAt: new Date().toISOString(),
+        updatedAt: stockChanged ? new Date().toISOString() : (existing.updatedAt || zipProd.updatedAt),
         syncStatus: 'synced',
       };
       productsToWrite.push(updatedProduct);
@@ -2146,9 +2148,13 @@ export async function executeFullMerge(
   }
 
   // 2. Products — merge/overwrite matching products in activeStoreId, add new ones, preserve all others
-  const thisBranchProds = allProds.filter((p) => belongsToStore(p, activeStoreId)) as Product[];
+  // Deduplicate existing local products first so matching and stock reconciliation target a single stable ID
+  await deduplicateStoreProducts(activeStoreId, db);
+  const cleanAllProds = await getRecordsFromStore(db, 'products');
+
+  const thisBranchProds = cleanAllProds.filter((p) => belongsToStore(p, activeStoreId)) as Product[];
   const otherBranchProdIds = new Set(
-    allProds.filter((p) => !belongsToStore(p, activeStoreId)).map((p) => p.id)
+    cleanAllProds.filter((p) => !belongsToStore(p, activeStoreId)).map((p) => p.id)
   );
   const thisBranchProdById = new Map(thisBranchProds.map((p) => [p.id, p]));
   const thisBranchProdByBarcode = new Map(
@@ -2169,10 +2175,27 @@ export async function executeFullMerge(
   const preExistingLocalProdIds = new Set(thisBranchProds.map((p) => p.id));
   const usedThisBranchProdIds = new Set(thisBranchProds.map((p) => p.id));
   const usedBarcodes = new Set(
-    allProds.filter((p) => p?.barcode).map((p) => String(p.barcode).trim().toLowerCase())
+    cleanAllProds.filter((p) => p?.barcode).map((p) => String(p.barcode).trim().toLowerCase())
   );
   const productIdMap = new Map<string, string>();
   const productsToWrite: Product[] = [];
+
+  interface StockReconcileCandidate {
+    localProdId: string;
+    nameKey: string;
+    barcodeKey: string;
+    localStock: number;
+    localTime: number;
+    incomingStock: number;
+    incomingTime: number;
+    incomingHasRealTime: boolean;
+    incomingOnlySalesQty: number;
+    localOnlySalesQty: number;
+    newRefundQty: number;
+    localRefundedInBackupQty: number;
+  }
+  const reconcileByLocalId = new Map<string, StockReconcileCandidate>();
+  const reconcileByName = new Map<string, StockReconcileCandidate>();
 
   if (Array.isArray(parsed.products)) {
     parsed.products.forEach((rawProd, idx) => {
@@ -2253,6 +2276,40 @@ export async function executeFullMerge(
       }
 
       if (existing) {
+        const rawUpdatedAt = rawProd?.updatedAt || (rawProd as { updated_at?: string })?.updated_at;
+        const incomingHasRealTime = Boolean(rawUpdatedAt);
+        const incomingTime = incomingHasRealTime ? (Date.parse(String(rawUpdatedAt)) || 0) : 0;
+        const localTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+        const existingNormName = normalizeProductNameKey(existing.name || normalized.name);
+        const existingNormBarcode = (existing.barcode || normalized.barcode || '').trim().toLowerCase();
+
+        // Keep original pre-merge local baseline for Step 4b reconciliation (preserve if same product appears twice in backup)
+        const prevCand = reconcileByLocalId.get(existing.id);
+        const cand: StockReconcileCandidate = prevCand
+          ? {
+              ...prevCand,
+              incomingStock: normalized.stock ?? prevCand.incomingStock,
+              incomingTime: Math.max(prevCand.incomingTime, incomingTime),
+              incomingHasRealTime: prevCand.incomingHasRealTime || incomingHasRealTime,
+            }
+          : {
+              localProdId: existing.id,
+              nameKey: existingNormName,
+              barcodeKey: existingNormBarcode,
+              localStock: Math.max(0, Number(existing.stock) || 0),
+              localTime,
+              incomingStock: Math.max(0, Number(normalized.stock ?? existing.stock) || 0),
+              incomingTime,
+              incomingHasRealTime,
+              incomingOnlySalesQty: 0,
+              localOnlySalesQty: 0,
+              newRefundQty: 0,
+              localRefundedInBackupQty: 0,
+            };
+        reconcileByLocalId.set(existing.id, cand);
+        if (existingNormName) reconcileByName.set(existingNormName, cand);
+        if (normName) reconcileByName.set(normName, cand);
+
         const mergedProduct: Product = {
           ...existing,
           ...normalized,
@@ -2262,9 +2319,13 @@ export async function executeFullMerge(
           categoryId: finalCategoryId || existing.categoryId,
           description: normalized.description || existing.description,
           image: imageValue || existing.image,
-          stock: overwriteStock ? (normalized.stock ?? existing.stock) : existing.stock,
+          // Final stock & updatedAt are reconciled accurately in Step 4b after transactions & restocks are matched
+          stock: existing.stock,
           storeId: activeStoreId,
-          updatedAt: new Date().toISOString(),
+          updatedAt:
+            incomingHasRealTime && incomingTime > localTime
+              ? normalized.updatedAt
+              : (existing.updatedAt || normalized.updatedAt),
           syncStatus: 'synced',
         };
         productsToWrite.push(mergedProduct);
@@ -2299,7 +2360,7 @@ export async function executeFullMerge(
           image: imageValue,
           storeId: activeStoreId,
           createdAt: normalized.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          updatedAt: normalized.updatedAt || new Date().toISOString(),
           syncStatus: 'synced',
         };
         productsToWrite.push(newProduct);
@@ -2392,8 +2453,22 @@ export async function executeFullMerge(
   );
   const usedThisBranchTxIds = new Set(thisBranchTxs.map((t) => t.id));
   const matchedLocalTxIds = new Set<string>();
-  const stockAdjustments: Array<{ productId?: string; name?: string; delta: number; onlyPreExisting: boolean }> = [];
+  const orphanAdjustments: Array<{ productId?: string; name?: string; delta: number }> = [];
   const txsToWrite: Transaction[] = [];
+
+  const findReconcileCandidate = (productId?: string, name?: string): StockReconcileCandidate | undefined => {
+    if (productId) {
+      const mapped = productIdMap.get(productId) || productId;
+      const scoped = makeScopedId(productId, activeStoreId);
+      const found =
+        reconcileByLocalId.get(mapped) ||
+        reconcileByLocalId.get(productId) ||
+        reconcileByLocalId.get(scoped);
+      if (found) return found;
+    }
+    const nKey = normalizeProductNameKey(name);
+    return nKey ? reconcileByName.get(nKey) : undefined;
+  };
 
   if (Array.isArray(parsed.transactions)) {
     parsed.transactions.forEach((rawTx, idx) => {
@@ -2424,16 +2499,30 @@ export async function executeFullMerge(
         // Never resurrect a refunded transaction back to completed when merging an older backup
         const finalStatus: 'completed' | 'refunded' =
           existing.status === 'refunded' || tx.status === 'refunded' ? 'refunded' : 'completed';
-        if (!overwriteStock && existing.status !== 'refunded' && finalStatus === 'refunded') {
+
+        if (existing.status !== 'refunded' && tx.status === 'refunded') {
           (mappedItems || []).forEach((item) => {
-            stockAdjustments.push({
-              productId: item.productId,
-              name: item.name,
-              delta: Number(item.quantity) || 0,
-              onlyPreExisting: true,
-            });
+            const qty = Number(item.quantity) || 0;
+            if (!qty) return;
+            const cand = findReconcileCandidate(item.productId, item.name);
+            if (cand) {
+              cand.newRefundQty += qty;
+            } else {
+              orphanAdjustments.push({ productId: item.productId, name: item.name, delta: qty });
+            }
+          });
+        } else if (existing.status === 'refunded' && tx.status !== 'refunded') {
+          // Local already refunded this sale that is still completed in the backup
+          (mappedItems || []).forEach((item) => {
+            const qty = Number(item.quantity) || 0;
+            if (!qty) return;
+            const cand = findReconcileCandidate(item.productId, item.name);
+            if (cand) {
+              cand.localRefundedInBackupQty += qty;
+            }
           });
         }
+
         const mergedTx: Transaction = {
           ...existing,
           ...tx,
@@ -2467,15 +2556,17 @@ export async function executeFullMerge(
         if (newTx.receiptNo && newTx.date) {
           thisBranchTxBySig.set(txSignature(newTx), newTx);
         }
-        // When keeping local stock as baseline, deduct newly added backup sales from pre-existing local products
-        if (!overwriteStock && newTx.status !== 'refunded') {
+
+        if (newTx.status !== 'refunded') {
           (mappedItems || []).forEach((item) => {
-            stockAdjustments.push({
-              productId: item.productId,
-              name: item.name,
-              delta: -(Number(item.quantity) || 0),
-              onlyPreExisting: true,
-            });
+            const qty = Number(item.quantity) || 0;
+            if (!qty) return;
+            const cand = findReconcileCandidate(item.productId, item.name);
+            if (cand) {
+              cand.incomingOnlySalesQty += qty;
+            } else {
+              orphanAdjustments.push({ productId: item.productId, name: item.name, delta: -qty });
+            }
           });
         }
         transactionsAdded++;
@@ -2483,31 +2574,83 @@ export async function executeFullMerge(
     });
   }
 
-  // When overwriting stock from an old backup, still deduct local-only completed sales missing from that backup
-  if (overwriteStock) {
-    thisBranchTxs.forEach((localTx) => {
-      if (matchedLocalTxIds.has(localTx.id) || localTx.status === 'refunded') return;
-      (localTx.items || []).forEach((item) => {
-        stockAdjustments.push({
-          productId: item.productId,
-          name: item.name,
-          delta: -(Number(item.quantity) || 0),
-          onlyPreExisting: false,
-        });
-      });
+  // Track local-only completed sales missing from the incoming backup so they are never lost
+  thisBranchTxs.forEach((localTx) => {
+    if (matchedLocalTxIds.has(localTx.id) || localTx.status === 'refunded') return;
+    (localTx.items || []).forEach((item) => {
+      const qty = Number(item.quantity) || 0;
+      if (!qty) return;
+      const cand = findReconcileCandidate(item.productId, item.name);
+      if (cand) {
+        cand.localOnlySalesQty += qty;
+      }
     });
-  }
+  });
 
   await putBatchToStore(db, 'transactions', txsToWrite);
 
-  // Apply queued stock deductions/returns cleanly against current deduplicated activeStoreId products
+  // Detect local-only restocks / positive manual adjustments so we protect genuine local stock increases
+  const localRestockProdIds = new Set<string>();
+  const localRestockProdNames = new Set<string>();
+  const incomingSMIdSet = new Set<string>();
+  const incomingSMSigSet = new Set<string>();
+  if (Array.isArray(parsed.stockMovements)) {
+    parsed.stockMovements.forEach((rawSm, idx) => {
+      const sm = normalizeLegacyStockMovement(rawSm, idx, activeStoreId);
+      if (!sm) return;
+      incomingSMIdSet.add(sm.id);
+      incomingSMIdSet.add(makeScopedId(sm.id, activeStoreId));
+      incomingSMSigSet.add(
+        `${normalizeProductNameKey(sm.productName)}|${(sm.timestamp || '').slice(0, 19)}|${sm.quantityChange}|${sm.type}`
+      );
+    });
+  }
+  allSMs
+    .filter((s) => belongsToStore(s, activeStoreId))
+    .forEach((sm: StockMovement) => {
+      const sig = `${normalizeProductNameKey(sm.productName)}|${(sm.timestamp || '').slice(0, 19)}|${sm.quantityChange}|${sm.type}`;
+      if (incomingSMIdSet.has(sm.id) || incomingSMSigSet.has(sig)) return;
+      if (
+        (Number(sm.quantityChange) || 0) > 0 &&
+        (sm.type === 'restock' || sm.type === 'adjustment')
+      ) {
+        if (sm.productId) localRestockProdIds.add(sm.productId);
+        if (sm.productName) localRestockProdNames.add(normalizeProductNameKey(sm.productName));
+      }
+    });
+
+  const incomingHistIdSet = new Set<string>();
+  if (Array.isArray(parsed.productHistory)) {
+    parsed.productHistory.forEach((rawH, idx) => {
+      const h = normalizeLegacyHistory(rawH, idx, activeStoreId);
+      if (!h) return;
+      incomingHistIdSet.add(h.id);
+      incomingHistIdSet.add(makeScopedId(h.id, activeStoreId));
+    });
+  }
+  allHist
+    .filter((h) => belongsToStore(h, activeStoreId))
+    .forEach((h: any) => {
+      if (incomingHistIdSet.has(h.id)) return;
+      if (h.action === 'restock') {
+        if (h.productId) localRestockProdIds.add(h.productId);
+        if (h.productName) localRestockProdNames.add(normalizeProductNameKey(h.productName));
+      }
+    });
+
+  // Step 4b: Reconcile product stock cleanly (never double-deduct, never ignore newer/lower backup stock)
   let stockAdjustedCount = 0;
-  if (stockAdjustments.length > 0) {
+  if (reconcileByLocalId.size > 0 || orphanAdjustments.length > 0) {
     const latestAllProds = await getRecordsFromStore(db, 'products');
     const latestBranchProds = latestAllProds.filter((p) =>
       belongsToStore(p, activeStoreId)
     ) as Product[];
     const latestById = new Map(latestBranchProds.map((p) => [p.id, { ...p }]));
+    const latestByBarcode = new Map(
+      latestBranchProds
+        .filter((p) => p.barcode)
+        .map((p) => [String(p.barcode).trim().toLowerCase(), latestById.get(p.id)!])
+    );
     const latestByName = new Map(
       latestBranchProds
         .filter((p) => p.name)
@@ -2515,7 +2658,47 @@ export async function executeFullMerge(
     );
     const adjustedProdIds = new Set<string>();
 
-    stockAdjustments.forEach((adj) => {
+    // 1. Reconcile matched products using both transaction-adjusted baselines
+    reconcileByLocalId.forEach((cand) => {
+      const targetProd =
+        latestById.get(cand.localProdId) ||
+        (cand.barcodeKey ? latestByBarcode.get(cand.barcodeKey) : undefined) ||
+        (cand.nameKey ? latestByName.get(cand.nameKey) : undefined);
+      if (!targetProd) return;
+
+      const fromLocal = Math.max(0, cand.localStock - cand.incomingOnlySalesQty + cand.newRefundQty);
+      const fromIncoming = Math.max(
+        0,
+        cand.incomingStock - cand.localOnlySalesQty + cand.localRefundedInBackupQty
+      );
+      const hasLocalOnlyRestock =
+        localRestockProdIds.has(cand.localProdId) ||
+        localRestockProdIds.has(targetProd.id) ||
+        (cand.nameKey ? localRestockProdNames.has(cand.nameKey) : false);
+
+      let finalStock: number;
+      if (overwriteStock) {
+        finalStock = fromIncoming;
+      } else if (fromLocal === fromIncoming) {
+        finalStock = fromLocal;
+      } else if (cand.incomingHasRealTime && cand.incomingTime > cand.localTime && !hasLocalOnlyRestock) {
+        finalStock = fromIncoming;
+      } else if (fromIncoming < fromLocal && !hasLocalOnlyRestock) {
+        // Handles stale local timestamps (e.g. previous import bumped updatedAt) and missing legacy timestamps
+        finalStock = fromIncoming;
+      } else {
+        finalStock = fromLocal;
+      }
+
+      if (finalStock !== targetProd.stock) {
+        targetProd.stock = finalStock;
+        targetProd.updatedAt = new Date().toISOString();
+        adjustedProdIds.add(targetProd.id);
+      }
+    });
+
+    // 2. Apply incoming-only sales/refunds for pre-existing local products absent from parsed.products
+    orphanAdjustments.forEach((adj) => {
       if (!adj.delta) return;
       let targetProd: Product | undefined;
       if (adj.productId) {
@@ -2526,11 +2709,7 @@ export async function executeFullMerge(
       if (!targetProd && adj.name) {
         targetProd = latestByName.get(normalizeProductNameKey(adj.name));
       }
-      if (!targetProd) return;
-      if (adj.onlyPreExisting && !preExistingLocalProdIds.has(targetProd.id)) {
-        // Brand-new product imported from the same backup already reflects that backup's sales
-        return;
-      }
+      if (!targetProd || !preExistingLocalProdIds.has(targetProd.id)) return;
       targetProd.stock = Math.max(0, (targetProd.stock || 0) + adj.delta);
       targetProd.updatedAt = new Date().toISOString();
       adjustedProdIds.add(targetProd.id);

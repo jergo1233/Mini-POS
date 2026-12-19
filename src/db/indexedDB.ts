@@ -1565,6 +1565,7 @@ export async function deduplicateStoreProducts(
     });
 
     const keeper = { ...sorted[0] };
+    let latestStockTime = new Date(keeper.updatedAt || keeper.createdAt || 0).getTime() || 0;
     let changed = false;
 
     for (let i = 1; i < sorted.length; i++) {
@@ -1588,14 +1589,20 @@ export async function deduplicateStoreProducts(
         keeper.cost = dup.cost;
         changed = true;
       }
-      if ((!keeper.stock || keeper.stock === 0) && dup.stock > 0) {
+
+      const dupTime = new Date(dup.updatedAt || dup.createdAt || 0).getTime() || 0;
+      if (dupTime > latestStockTime && typeof dup.stock === 'number') {
+        keeper.stock = dup.stock;
+        keeper.updatedAt = dup.updatedAt || keeper.updatedAt;
+        latestStockTime = dupTime;
+        changed = true;
+      } else if ((!keeper.stock || keeper.stock === 0) && dup.stock > 0 && dupTime === latestStockTime) {
         keeper.stock = dup.stock;
         changed = true;
       }
     }
 
     if (changed) {
-      keeper.updatedAt = new Date().toISOString();
       keepersToUpdate.push(keeper);
     }
   });
