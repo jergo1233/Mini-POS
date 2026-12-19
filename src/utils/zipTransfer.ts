@@ -340,7 +340,6 @@ export async function exportSalesTransferZip(): Promise<void> {
   const transactions = await getAllTransactions();
   const stockMovements = await getAllStockMovements(db);
   const customers = await getAllCustomers();
-  const history = await getAllProductHistory();
 
   const zip = new JSZip();
 
@@ -362,7 +361,6 @@ export async function exportSalesTransferZip(): Promise<void> {
   zip.file('transactions.json', JSON.stringify(transactions, null, 2));
   zip.file('stock_movements.json', JSON.stringify(stockMovements, null, 2));
   zip.file('customers.json', JSON.stringify(customers, null, 2));
-  zip.file('product_history.json', JSON.stringify(history, null, 2));
 
   const zipContent = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
   const dateStr = new Date().toISOString().slice(0, 10);
@@ -412,26 +410,15 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
       const text = await file.text();
       const parsed = JSON.parse(text);
       result.exportType = 'legacy_json';
-
-      const prodsList: Product[] = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed.products)
-        ? parsed.products
-        : Array.isArray(parsed.data)
-        ? parsed.data
-        : Array.isArray(parsed.items)
-        ? parsed.items
-        : [];
-
       result.parsedData = {
-        products: prodsList,
-        categories: Array.isArray(parsed.categories) ? parsed.categories : [],
-        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-        stockMovements: Array.isArray(parsed.stockMovements) ? parsed.stockMovements : [],
-        customers: Array.isArray(parsed.customers) ? parsed.customers : [],
-        cashiers: Array.isArray(parsed.cashiers) ? parsed.cashiers : [],
+        products: parsed.products || [],
+        categories: parsed.categories || [],
+        transactions: parsed.transactions || [],
+        stockMovements: parsed.stockMovements || [],
+        customers: parsed.customers || [],
+        cashiers: parsed.cashiers || [],
         settings: parsed.settings,
-        productHistory: Array.isArray(parsed.productHistory) ? parsed.productHistory : [],
+        productHistory: parsed.productHistory || [],
       };
       result.storeName = parsed.metadata?.storeName || parsed.settings?.storeName;
       result.exportedAt = parsed.exportedAt || parsed.metadata?.timestamp;
@@ -675,8 +662,7 @@ export async function inspectZipFile(file: File): Promise<ZipInspection> {
  * CRITICAL RULE: Updates product info/prices WITHOUT overwriting Cashier's local stock levels!
  */
 export async function executeProductsOnlyImport(
-  inspection: ZipInspection,
-  targetStoreId?: string
+  inspection: ZipInspection
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
   let productsAdded = 0;
@@ -694,20 +680,6 @@ export async function executeProductsOnlyImport(
   for (const cat of zipCategories) {
     if (cat && cat.id && cat.name && !existingCatIds.has(cat.id)) {
       await saveCategory(cat, db);
-      existingCatIds.add(cat.id);
-      categoriesAdded++;
-    }
-  }
-
-  // Auto-discover categories from products if category not registered
-  for (const prod of zipProducts) {
-    if (prod && prod.categoryId && !existingCatIds.has(prod.categoryId)) {
-      const autoCat: Category = {
-        id: prod.categoryId,
-        name: prod.categoryId.replace(/^cat-/, '').replace(/[-_]/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase()),
-      };
-      await saveCategory(autoCat, db);
-      existingCatIds.add(prod.categoryId);
       categoriesAdded++;
     }
   }
@@ -747,8 +719,8 @@ export async function executeProductsOnlyImport(
       const updatedProduct: Product = {
         ...existing,
         name: zipProd.name,
-        sku: zipProd.sku || existing.sku || '',
-        barcode: zipProd.barcode || existing.barcode || '',
+        sku: zipProd.sku || existing.sku,
+        barcode: zipProd.barcode || existing.barcode,
         price: zipProd.price ?? existing.price,
         cost: zipProd.cost ?? existing.cost,
         categoryId: zipProd.categoryId || existing.categoryId,
@@ -757,7 +729,6 @@ export async function executeProductsOnlyImport(
         stock: existing.stock, // PRESERVE EXISTING LOCAL STOCK!
         updatedAt: new Date().toISOString(),
         syncStatus: 'synced',
-        storeId: targetStoreId || existing.storeId || zipProd.storeId || 'store-main',
       };
       await saveProduct(updatedProduct, db);
       productsUpdated++;
@@ -765,14 +736,11 @@ export async function executeProductsOnlyImport(
       // BRAND NEW PRODUCT: Add new product to Cashier's POS
       const newProduct: Product = {
         ...zipProd,
-        sku: zipProd.sku || '',
-        barcode: zipProd.barcode || '',
         stock: zipProd.stock ?? 0, // Opening stock for new item
         image: imageBlob,
         createdAt: zipProd.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         syncStatus: 'synced',
-        storeId: targetStoreId || zipProd.storeId || 'store-main',
       };
       await saveProduct(newProduct, db);
       productsAdded++;
@@ -801,8 +769,7 @@ export async function executeProductsOnlyImport(
  * Merges sales records from Cashier -> Admin without duplicating transactions
  */
 export async function executeSalesTransferImport(
-  inspection: ZipInspection,
-  targetStoreId?: string
+  inspection: ZipInspection
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
   let transactionsAdded = 0;
@@ -824,11 +791,7 @@ export async function executeSalesTransferImport(
         await new Promise<void>((resolve, reject) => {
           const idbTx = db.transaction('transactions', 'readwrite');
           const store = idbTx.objectStore('transactions');
-          const req = store.put({
-            ...tx,
-            syncStatus: 'synced',
-            storeId: targetStoreId || tx.storeId || 'store-main',
-          });
+          const req = store.put({ ...tx, syncStatus: 'synced' });
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error);
         });
@@ -848,11 +811,7 @@ export async function executeSalesTransferImport(
       await new Promise<void>((resolve, reject) => {
         const idbTx = db.transaction('stock_movements', 'readwrite');
         const store = idbTx.objectStore('stock_movements');
-        const req = store.put({
-          ...sm,
-          syncStatus: 'synced',
-          storeId: targetStoreId || sm.storeId || 'store-main',
-        });
+        const req = store.put({ ...sm, syncStatus: 'synced' });
         req.onsuccess = () => resolve();
         req.onerror = () => reject(req.error);
       });
@@ -866,29 +825,8 @@ export async function executeSalesTransferImport(
 
   for (const cust of zipCustomers) {
     if (cust && cust.id && !localCustIds.has(cust.id)) {
-      await saveCustomer({
-        ...cust,
-        storeId: targetStoreId || cust.storeId || 'store-main',
-      }, db);
+      await saveCustomer(cust, db);
       customersAdded++;
-    }
-  }
-
-  // Merge Product History Logs
-  const zipHistory = inspection.parsedData.productHistory || [];
-  if (Array.isArray(zipHistory) && zipHistory.length > 0) {
-    const localHistory = await getAllProductHistory();
-    const localHistIds = new Set(localHistory.map((h) => h.id));
-    for (const log of zipHistory) {
-      if (log && log.id && !localHistIds.has(log.id)) {
-        await new Promise<void>((resolve, reject) => {
-          const idbTx = db.transaction('product_history', 'readwrite');
-          const store = idbTx.objectStore('product_history');
-          const req = store.put(log);
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-      }
     }
   }
 
@@ -915,8 +853,7 @@ export async function executeSalesTransferImport(
  */
 export async function executeFullRestore(
   inspection: ZipInspection,
-  createSafetyBackup = true,
-  targetStoreId?: string
+  createSafetyBackup = true
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
 
@@ -942,32 +879,15 @@ export async function executeFullRestore(
   const imagesMap = parsed.imagesMap || new Map<string, Blob>();
 
   // Restore Categories (Merge: Add if not exists)
-  const localCategories = await getAllCategories(db);
-  const localCatIds = new Set(localCategories.map((c) => c.id));
-
   if (Array.isArray(parsed.categories)) {
+    const localCategories = await getAllCategories(db);
+    const localCatIds = new Set(localCategories.map((c) => c.id));
     for (const cat of parsed.categories) {
       if (cat && cat.id && cat.name) {
         if (!localCatIds.has(cat.id)) {
           await saveCategory(cat, db);
-          localCatIds.add(cat.id);
           categoriesAdded++;
         }
-      }
-    }
-  }
-
-  // Auto-discover categories from imported products
-  if (Array.isArray(parsed.products)) {
-    for (const prod of parsed.products) {
-      if (prod && prod.categoryId && !localCatIds.has(prod.categoryId)) {
-        const autoCat: Category = {
-          id: prod.categoryId,
-          name: prod.categoryId.replace(/^cat-/, '').replace(/[-_]/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase()),
-        };
-        await saveCategory(autoCat, db);
-        localCatIds.add(prod.categoryId);
-        categoriesAdded++;
       }
     }
   }
@@ -1012,6 +932,8 @@ export async function executeFullRestore(
 
         // SMART INVENTORY ALIGNMENT:
         // Find any local stock movements (e.g. sales, returns, restocks) that are NOT present in the backup.
+        // These represent the sales/events that occurred after the backup was taken (even if the product was deleted locally).
+        // We apply their quantity changes to the backup stock level to get the correct current stock!
         const pMovements = localMovementsByProduct.get(prod.id) || [];
         const newMovements = pMovements.filter(m => !backupSMIds.has(m.id));
         const localAdjustment = newMovements.reduce((sum, m) => sum + m.quantityChange, 0);
@@ -1027,12 +949,9 @@ export async function executeFullRestore(
 
         const productToSave: Product = {
           ...prod,
-          sku: prod.sku || '',
-          barcode: prod.barcode || '',
           stock: finalStock,
           image: imageBlob || prod.image,
           syncStatus: 'synced',
-          storeId: targetStoreId || prod.storeId || 'store-main',
         };
         await saveProduct(productToSave, db);
       }
@@ -1046,11 +965,7 @@ export async function executeFullRestore(
         await new Promise<void>((resolve, reject) => {
           const idbTx = db.transaction('transactions', 'readwrite');
           const store = idbTx.objectStore('transactions');
-          const req = store.put({
-            ...tx,
-            syncStatus: 'synced',
-            storeId: targetStoreId || tx.storeId || 'store-main',
-          });
+          const req = store.put({ ...tx, syncStatus: 'synced' });
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error);
         });
@@ -1066,11 +981,7 @@ export async function executeFullRestore(
         await new Promise<void>((resolve, reject) => {
           const idbTx = db.transaction('stock_movements', 'readwrite');
           const store = idbTx.objectStore('stock_movements');
-          const req = store.put({
-            ...sm,
-            syncStatus: 'synced',
-            storeId: targetStoreId || sm.storeId || 'store-main',
-          });
+          const req = store.put({ ...sm, syncStatus: 'synced' });
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error);
         });
@@ -1085,10 +996,7 @@ export async function executeFullRestore(
     const localCustIds = new Set(localCusts.map(c => c.id));
     for (const cust of parsed.customers) {
       if (cust && cust.id && !localCustIds.has(cust.id)) {
-        await saveCustomer({
-          ...cust,
-          storeId: targetStoreId || cust.storeId || 'store-main',
-        }, db);
+        await saveCustomer(cust, db);
         customersAdded++;
       }
     }
@@ -1100,10 +1008,7 @@ export async function executeFullRestore(
     const localCashierIds = new Set(localCashiers.map(c => c.id));
     for (const cashier of parsed.cashiers) {
       if (cashier && cashier.id && !localCashierIds.has(cashier.id)) {
-        await saveCashier({
-          ...cashier,
-          storeId: targetStoreId || cashier.storeId || 'store-main',
-        }, db);
+        await saveCashier(cashier, db);
         cashiersAdded++;
       }
     }
@@ -1143,7 +1048,6 @@ export async function executeFullRestore(
   if (parsed.settings) {
     const safeSettingsToSave: Settings = {
       ...parsed.settings,
-      storeId: targetStoreId || currentSettings.storeId || parsed.settings.storeId || 'store-main',
       adminPin: currentSettings.adminPin || parsed.settings.adminPin || '',
       adminPinHash: currentSettings.adminPinHash,
       adminPinSalt: currentSettings.adminPinSalt,
@@ -1155,12 +1059,12 @@ export async function executeFullRestore(
       recoveryLockoutUntil: currentSettings.recoveryLockoutUntil,
       isSetup: currentSettings.isSetup !== undefined ? currentSettings.isSetup : true,
     };
-    await saveSettings(safeSettingsToSave, targetStoreId || currentSettings.storeId || 'store-main', db);
+    await saveSettings(safeSettingsToSave, db);
   }
 
   return {
     success: true,
-    message: `Merge Restore completed! Merged ${productsAdded} new products, updated ${productsUpdated} existing products, merged ${transactionsAdded} sales, and restored ${cashiersAdded} cashiers. All business records are ready.`,
+    message: `Merge Restore completed! Merged ${productsAdded} new products, updated ${productsUpdated} existing products (aligned with actual sales), merged ${transactionsAdded} sales, and restored ${imagesRestored} product images. All other business logs were fully preserved.`,
     summary: {
       productsAdded,
       productsUpdated,

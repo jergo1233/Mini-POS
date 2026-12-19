@@ -20,7 +20,6 @@ import {
   Cashier,
   CashierResetRequest,
   DEFAULT_SETTINGS,
-  saveCategory,
   getAppState,
   saveAppState,
   removeAppState,
@@ -101,24 +100,8 @@ export default function App() {
         getAllResetRequests(),
       ]);
 
-      // Ensure any categories present in imported products are available in categories list
-      const catMap = new Map(cats.map((c) => [c.id, c]));
-      let hasNewCat = false;
-      for (const p of prods) {
-        if (p.categoryId && !catMap.has(p.categoryId)) {
-          const autoCat: Category = {
-            id: p.categoryId,
-            name: p.categoryId.replace(/^cat-/, '').replace(/[-_]/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase()),
-          };
-          catMap.set(p.categoryId, autoCat);
-          hasNewCat = true;
-          saveCategory(autoCat).catch(() => {});
-        }
-      }
-      const resolvedCats = hasNewCat ? Array.from(catMap.values()) : cats;
-
       setProducts(prods);
-      setCategories(resolvedCats);
+      setCategories(cats);
       setTransactions(txs);
       setCustomers(custs);
       setSettings(sets || DEFAULT_SETTINGS);

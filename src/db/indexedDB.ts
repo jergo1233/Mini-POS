@@ -454,21 +454,11 @@ export async function getAllProducts(
       const tx = db.transaction('products', 'readonly');
       const store = tx.objectStore('products');
       const request = store.getAll();
-      request.onsuccess = async () => {
+      request.onsuccess = () => {
         let list = (request.result || []) as Product[];
         if (targetStoreId) {
-          const accounts = await getAllStoreAccounts(db);
-          // If 1 or 0 registered store accounts, show ALL products across all menus
-          if (accounts.length <= 1) {
-            resolve(list);
-            return;
-          }
-          // If multiple registered store branches exist, only filter out products belonging to OTHER known branches
-          const otherStoreIds = new Set(
-            accounts.filter((a) => a.id !== targetStoreId).map((a) => a.id)
-          );
           list = list.filter(
-            (p) => !p.storeId || p.storeId === targetStoreId || !otherStoreIds.has(p.storeId)
+            (p) => p.storeId === targetStoreId || (!p.storeId && targetStoreId === 'store-main')
           );
         }
         resolve(list);
@@ -564,18 +554,15 @@ export async function getAllTransactions(
       const tx = db.transaction('transactions', 'readonly');
       const store = tx.objectStore('transactions');
       const request = store.getAll();
-      request.onsuccess = async () => {
+      request.onsuccess = () => {
         let results = (request.result || []) as Transaction[];
         if (targetStoreId) {
-          const accounts = await getAllStoreAccounts(db);
-          if (accounts.length > 1) {
-            const otherStoreIds = new Set(
-              accounts.filter((a) => a.id !== targetStoreId).map((a) => a.id)
-            );
-            results = results.filter(
-              (t) => !t.storeId || t.storeId === targetStoreId || !otherStoreIds.has(t.storeId)
-            );
-          }
+          results = results.filter(
+            (t) =>
+              !t.storeId ||
+              t.storeId === targetStoreId ||
+              (targetStoreId === 'store-main' && !t.storeId)
+          );
         }
         results.sort(
           (a: Transaction, b: Transaction) => new Date(b.date).getTime() - new Date(a.date).getTime()
@@ -848,18 +835,12 @@ export async function getAllCashiers(
       const tx = db.transaction('cashiers', 'readonly');
       const store = tx.objectStore('cashiers');
       const req = store.getAll();
-      req.onsuccess = async () => {
+      req.onsuccess = () => {
         let list = (req.result || []) as Cashier[];
         if (targetStoreId) {
-          const accounts = await getAllStoreAccounts(db);
-          if (accounts.length > 1) {
-            const otherStoreIds = new Set(
-              accounts.filter((a) => a.id !== targetStoreId).map((a) => a.id)
-            );
-            list = list.filter(
-              (c) => !c.storeId || c.storeId === targetStoreId || !otherStoreIds.has(c.storeId)
-            );
-          }
+          list = list.filter(
+            (c) => c.storeId === targetStoreId || (!c.storeId && targetStoreId === 'store-main')
+          );
         }
         resolve(list);
       };
