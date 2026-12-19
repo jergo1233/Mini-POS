@@ -592,9 +592,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (pendingZipInspection.exportType === 'full_backup' || pendingZipInspection.exportType === 'legacy_json') {
         result = await executeFullRestore(pendingZipInspection, true, activeStoreId);
       } else if (pendingZipInspection.exportType === 'products_transfer') {
-        result = await executeProductsOnlyImport(pendingZipInspection);
+        result = await executeProductsOnlyImport(pendingZipInspection, activeStoreId);
       } else if (pendingZipInspection.exportType === 'sales_transfer') {
-        result = await executeSalesTransferImport(pendingZipInspection);
+        result = await executeSalesTransferImport(pendingZipInspection, activeStoreId);
       } else {
         throw new Error('Unsupported export type.');
       }
@@ -605,7 +605,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setImportSuccess({
           message: result.message,
           summary: {
-            productsAdded: result.summary.productsAdded,
+            productsAdded: result.summary.productsAdded + result.summary.productsUpdated,
             categoriesAdded: result.summary.categoriesAdded,
             transactionsAdded: result.summary.transactionsAdded,
             customersAdded: result.summary.customersAdded,

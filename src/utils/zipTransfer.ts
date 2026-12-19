@@ -771,12 +771,39 @@ export async function inspectZipFile(file: File, activeStoreId?: string): Promis
       }
     }
 
+    const findZipEntry = (name: string) => {
+      const exact = zip.file(name);
+      if (exact) return exact;
+      const lower = name.toLowerCase();
+      const matchedKey = Object.keys(zip.files).find(
+        (k) => !zip.files[k].dir && k.toLowerCase().endsWith(`/${lower}`)
+      );
+      return matchedKey ? zip.file(matchedKey) : null;
+    };
+
+    const readJsonArrayFromZip = async (filename: string, fallbackKeys: string[] = []): Promise<any[] | undefined> => {
+      const entry = findZipEntry(filename);
+      if (!entry) return undefined;
+      try {
+        const text = (await entry.async('text')).replace(/^\uFEFF/, '').trim();
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) return parsed;
+        if (parsed && typeof parsed === 'object' && fallbackKeys.length > 0) {
+          return extractLegacyArray(parsed, fallbackKeys);
+        }
+        return [];
+      } catch (e) {
+        console.warn(`Failed to parse ${filename} in ZIP:`, e);
+        return undefined;
+      }
+    };
+
     // 1. Read manifest.json
     let manifest: ZipManifest | undefined = undefined;
-    const manifestFile = zip.file('manifest.json');
+    const manifestFile = findZipEntry('manifest.json');
     if (manifestFile) {
       try {
-        const text = await manifestFile.async('text');
+        const text = (await manifestFile.async('text')).replace(/^\uFEFF/, '').trim();
         manifest = JSON.parse(text);
         result.exportType = manifest?.exportType || 'full_backup';
         result.version = manifest?.version || 5;
@@ -791,11 +818,17 @@ export async function inspectZipFile(file: File, activeStoreId?: string): Promis
 
     // 2. Read products & categories
     let products: Product[] = [];
-    const productsFile = zip.file('products.json');
+    const productsFile = findZipEntry('products.json');
     if (productsFile) {
       try {
-        const text = await productsFile.async('text');
-        products = JSON.parse(text);
+        const text = (await productsFile.async('text')).replace(/^\uFEFF/, '').trim();
+        const parsedProds = JSON.parse(text);
+        const rawProds = Array.isArray(parsedProds)
+          ? parsedProds
+          : extractLegacyArray(parsedProds, ['products', 'items']);
+        products = rawProds
+          .map((p, i) => normalizeLegacyProduct(p, i, activeStoreId))
+          .filter((p): p is Product => p !== null);
         result.parsedData.products = products;
       } catch (e) {
         result.error = 'Failed to parse products.json in ZIP archive.';
@@ -804,109 +837,140 @@ export async function inspectZipFile(file: File, activeStoreId?: string): Promis
     }
 
     let categories: Category[] = [];
-    const categoriesFile = zip.file('categories.json');
-    if (categoriesFile) {
-      try {
-        const text = await categoriesFile.async('text');
-        categories = JSON.parse(text);
-        result.parsedData.categories = categories;
-      } catch (e) {
-        // ignore
-      }
+    const rawCategories = await readJsonArrayFromZip('categories.json', ['categories']);
+    if (rawCategories) {
+      categories = rawCategories
+        .map((c, i) => normalizeLegacyCategory(c, i, activeStoreId))
+        .filter((c): c is Category => c !== null);
+      result.parsedData.categories = categories;
     }
 
-    // 3. Read transactions, stock movements, customers, cashiers, settings
-    const transactionsFile = zip.file('transactions.json');
-    if (transactionsFile) {
-      try {
-        const text = await transactionsFile.async('text');
-        result.parsedData.transactions = JSON.parse(text);
-      } catch (e) {
-        // ignore
-      }
+    // 3. Read transactions, stock movements, customers, cashiers, settings, history, reset requests
+    const rawTransactions = await readJsonArrayFromZip('transactions.json', ['transactions', 'sales', 'orders']);
+    if (rawTransactions) {
+      result.parsedData.transactions = rawTransactions
+        .map((t, i) => normalizeLegacyTransaction(t, i, activeStoreId))
+        .filter((t): t is Transaction => t !== null);
     }
 
-    const stockMovementsFile = zip.file('stock_movements.json');
-    if (stockMovementsFile) {
-      try {
-        const text = await stockMovementsFile.async('text');
-        result.parsedData.stockMovements = JSON.parse(text);
-      } catch (e) {
-        // ignore
-      }
+    const rawStockMovements = await readJsonArrayFromZip('stock_movements.json', ['stockMovements', 'stock_movements']);
+    if (rawStockMovements) {
+      result.parsedData.stockMovements = rawStockMovements
+        .map((m, i) => normalizeLegacyStockMovement(m, i, activeStoreId))
+        .filter((m): m is StockMovement => m !== null);
     }
 
-    const customersFile = zip.file('customers.json');
-    if (customersFile) {
-      try {
-        const text = await customersFile.async('text');
-        result.parsedData.customers = JSON.parse(text);
-      } catch (e) {
-        // ignore
-      }
+    const rawCustomers = await readJsonArrayFromZip('customers.json', ['customers']);
+    if (rawCustomers) {
+      result.parsedData.customers = rawCustomers
+        .map((c, i) => normalizeLegacyCustomer(c, i, activeStoreId))
+        .filter((c): c is Customer => c !== null);
     }
 
-    const cashiersFile = zip.file('cashiers.json');
-    if (cashiersFile) {
-      try {
-        const text = await cashiersFile.async('text');
-        result.parsedData.cashiers = JSON.parse(text);
-      } catch (e) {
-        // ignore
-      }
+    const rawCashiers = await readJsonArrayFromZip('cashiers.json', ['cashiers', 'staff']);
+    if (rawCashiers) {
+      result.parsedData.cashiers = rawCashiers
+        .map((c, i) => normalizeLegacyCashier(c, i, activeStoreId))
+        .filter((c): c is Cashier => c !== null);
     }
 
-    const settingsFile = zip.file('settings.json');
+    const settingsFile = findZipEntry('settings.json');
     if (settingsFile) {
       try {
-        const text = await settingsFile.async('text');
+        const text = (await settingsFile.async('text')).replace(/^\uFEFF/, '').trim();
         result.parsedData.settings = JSON.parse(text);
       } catch (e) {
         // ignore
       }
     }
 
-    const productHistoryFile = zip.file('product_history.json');
-    if (productHistoryFile) {
-      try {
-        const text = await productHistoryFile.async('text');
-        result.parsedData.productHistory = JSON.parse(text);
-      } catch (e) {
-        // ignore
+    const rawHistory = await readJsonArrayFromZip('product_history.json', ['productHistory', 'product_history', 'history']);
+    if (rawHistory) {
+      result.parsedData.productHistory = rawHistory
+        .map((h, i) => normalizeLegacyHistory(h, i, activeStoreId))
+        .filter((h): h is any => h !== null);
+    }
+
+    const rawResetRequests = await readJsonArrayFromZip('reset_requests.json', ['resetRequests', 'reset_requests']);
+    if (rawResetRequests) {
+      result.parsedData.resetRequests = rawResetRequests
+        .map((r, i) => normalizeLegacyResetRequest(r, i, activeStoreId))
+        .filter((r): r is any => r !== null);
+    }
+
+    // Check if ZIP contains a single legacy .json backup file instead of split files
+    if (
+      !productsFile &&
+      !rawTransactions &&
+      !rawCategories &&
+      !rawCustomers &&
+      !rawCashiers
+    ) {
+      const jsonEntries = Object.keys(zip.files).filter(
+        (k) => !zip.files[k].dir && k.toLowerCase().endsWith('.json') && !k.toLowerCase().endsWith('manifest.json')
+      );
+      for (const jsonKey of jsonEntries) {
+        try {
+          const text = (await zip.file(jsonKey)!.async('text')).replace(/^\uFEFF/, '').trim();
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const lp = extractLegacyArray(parsed, ['products', 'items']);
+            const lc = extractLegacyArray(parsed, ['categories']);
+            const lt = extractLegacyArray(parsed, ['transactions', 'sales', 'orders']);
+            const lsm = extractLegacyArray(parsed, ['stockMovements', 'stock_movements']);
+            const lcu = extractLegacyArray(parsed, ['customers']);
+            const lca = extractLegacyArray(parsed, ['cashiers', 'staff']);
+            const lh = extractLegacyArray(parsed, ['productHistory', 'product_history', 'history']);
+            const lrr = extractLegacyArray(parsed, ['resetRequests', 'reset_requests']);
+            if (lp.length || lc.length || lt.length || lsm.length || lcu.length || lca.length || lh.length || lrr.length) {
+              products = lp.map((p, i) => normalizeLegacyProduct(p, i, activeStoreId)).filter((p): p is Product => p !== null);
+              categories = lc.map((c, i) => normalizeLegacyCategory(c, i, activeStoreId)).filter((c): c is Category => c !== null);
+              result.parsedData.products = products;
+              result.parsedData.categories = categories;
+              result.parsedData.transactions = lt.map((t, i) => normalizeLegacyTransaction(t, i, activeStoreId)).filter((t): t is Transaction => t !== null);
+              result.parsedData.stockMovements = lsm.map((m, i) => normalizeLegacyStockMovement(m, i, activeStoreId)).filter((m): m is StockMovement => m !== null);
+              result.parsedData.customers = lcu.map((c, i) => normalizeLegacyCustomer(c, i, activeStoreId)).filter((c): c is Customer => c !== null);
+              result.parsedData.cashiers = lca.map((c, i) => normalizeLegacyCashier(c, i, activeStoreId)).filter((c): c is Cashier => c !== null);
+              result.parsedData.productHistory = lh.map((h, i) => normalizeLegacyHistory(h, i, activeStoreId)).filter((h): h is any => h !== null);
+              result.parsedData.resetRequests = lrr.map((r, i) => normalizeLegacyResetRequest(r, i, activeStoreId)).filter((r): r is any => r !== null);
+              result.parsedData.settings = extractLegacySettings(parsed);
+              result.storeName = result.storeName || parsed.metadata?.storeName || parsed.storeName || result.parsedData.settings?.storeName;
+              result.exportedAt = result.exportedAt || parsed.exportedAt || parsed.metadata?.timestamp;
+              result.exportType = 'full_backup';
+              break;
+            }
+          }
+        } catch {
+          // continue checking other json entries
+        }
       }
     }
 
-    const resetRequestsFile = zip.file('reset_requests.json');
-    if (resetRequestsFile) {
-      try {
-        const text = await resetRequestsFile.async('text');
-        result.parsedData.resetRequests = JSON.parse(text);
-      } catch (e) {
-        // ignore
-      }
-    }
-
-    // 4. Extract Product Images from images/ folder inside ZIP
+    // 4. Extract Product Images from images/ folder inside ZIP (works with or without root subfolder)
     const imagesMap = new Map<string, Blob>();
-    const imageFiles = Object.keys(zip.files).filter((f) => f.startsWith('images/') && !zip.files[f].dir);
+    const imageFiles = Object.keys(zip.files).filter(
+      (f) => !zip.files[f].dir && /(^|\/)images\//i.test(f)
+    );
 
     for (const imgPath of imageFiles) {
       try {
         const fileObj = zip.file(imgPath);
         if (fileObj) {
           const blob = await fileObj.async('blob');
-          // Extract product ID from filename e.g. "images/prod-123.png" -> "123"
-          const match = imgPath.match(/prod-([^.\/]+)/);
-          if (match && match[1]) {
-            imagesMap.set(match[1], blob);
+          const fileName = imgPath.split('/').pop() || '';
+          const withoutExt = fileName.replace(/\.[^.]+$/, '');
+          const cleanId = withoutExt.replace(/^prod-/, '');
+          if (cleanId) {
+            imagesMap.set(cleanId, blob);
           }
+          imagesMap.set(imgPath, blob);
         }
       } catch (e) {
         console.warn('Image extraction failed:', imgPath);
       }
     }
     result.parsedData.imagesMap = imagesMap;
-    result.counts.imagesCount = imagesMap.size;
+    result.counts.imagesCount = imageFiles.length;
 
     // Determine export type if no manifest was present
     if (!manifest) {
@@ -985,94 +1049,138 @@ export async function inspectZipFile(file: File, activeStoreId?: string): Promis
  * CRITICAL RULE: Updates product info/prices WITHOUT overwriting Cashier's local stock levels!
  */
 export async function executeProductsOnlyImport(
-  inspection: ZipInspection
+  inspection: ZipInspection,
+  targetStoreId?: string
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
+  const currentSettings = await getSettings(targetStoreId, db);
+  const activeStoreId = targetStoreId || currentSettings.storeId || 'store-main';
+
   let productsAdded = 0;
   let productsUpdated = 0;
   let categoriesAdded = 0;
+  let barcodesAdjusted = 0;
   let imagesRestored = 0;
 
   const zipProducts = inspection.parsedData.products || [];
   const zipCategories = inspection.parsedData.categories || [];
   const imagesMap = inspection.parsedData.imagesMap || new Map<string, Blob>();
 
-  // 1. Import Categories
+  // 1. Import Categories (including any missing category referenced by products)
   const existingCats = await getAllCategories(db);
   const existingCatIds = new Set(existingCats.map((c) => c.id));
-  for (const cat of zipCategories) {
-    if (cat && cat.id && cat.name && !existingCatIds.has(cat.id)) {
-      await saveCategory(cat, db);
-      categoriesAdded++;
+  const catsToWrite: Category[] = [];
+  zipCategories.forEach((cat, idx) => {
+    const normalized = normalizeLegacyCategory(cat, idx, activeStoreId);
+    if (normalized && !existingCatIds.has(normalized.id)) {
+      catsToWrite.push(normalized);
+      existingCatIds.add(normalized.id);
     }
-  }
+  });
 
-  // 2. Import Products with Inventory Protection
-  const localProducts = await getAllProducts(db);
-  const localProdIdMap = new Map(localProducts.map((p) => [p.id, p]));
+  // 2. Import Products with Inventory Protection + activeStoreId reassignment + barcode deduplication
+  const allLocalProducts = await getAllProducts(db);
+  const localProdIdMap = new Map(allLocalProducts.map((p) => [p.id, p]));
   const localBarcodeMap = new Map(
-    localProducts.filter((p) => p.barcode).map((p) => [p.barcode.toLowerCase(), p])
+    allLocalProducts.filter((p) => p.barcode).map((p) => [p.barcode.toLowerCase(), p])
+  );
+  const usedBarcodes = new Set(
+    allLocalProducts.filter((p) => p.barcode).map((p) => p.barcode.toLowerCase())
   );
 
-  for (const zipProd of zipProducts) {
-    if (!zipProd || !zipProd.id || !zipProd.name) continue;
+  const productsToWrite: Product[] = [];
+
+  zipProducts.forEach((rawProd, idx) => {
+    const zipProd = normalizeLegacyProduct(rawProd, idx, activeStoreId);
+    if (!zipProd) return;
+
+    if (zipProd.categoryId && !existingCatIds.has(zipProd.categoryId)) {
+      const readableName =
+        zipProd.categoryId
+          .replace(/^cat[-_]/i, '')
+          .replace(/[-_]/g, ' ')
+          .replace(/\b\w/g, (l) => l.toUpperCase()) || 'Imported';
+      catsToWrite.push({ id: zipProd.categoryId, name: readableName, storeId: activeStoreId });
+      existingCatIds.add(zipProd.categoryId);
+    }
 
     const existingById = localProdIdMap.get(zipProd.id);
     const existingByBarcode = zipProd.barcode ? localBarcodeMap.get(zipProd.barcode.toLowerCase()) : undefined;
     const existing = existingById || existingByBarcode;
 
     // Retrieve product image from extracted zip imagesMap if available
-    let imageBlob: Blob | undefined = undefined;
+    let imageBlob: Blob | string | undefined = undefined;
     if (imagesMap.has(zipProd.id)) {
       imageBlob = imagesMap.get(zipProd.id);
+      imagesRestored++;
+    } else if (typeof zipProd.image === 'string' && imagesMap.has(zipProd.image)) {
+      imageBlob = imagesMap.get(zipProd.image);
       imagesRestored++;
     } else if (typeof zipProd.image === 'string' && zipProd.image.startsWith('data:')) {
       try {
         imageBlob = base64ToBlob(zipProd.image);
         imagesRestored++;
-      } catch (e) {
-        // ignore
+      } catch {
+        imageBlob = zipProd.image;
       }
     } else if (existing?.image) {
-      imageBlob = existing.image as Blob;
+      imageBlob = existing.image;
     }
 
     if (existing) {
-      // UPDATE EXISTING PRODUCT: Update details & prices, KEEP Cashier's local stock quantity intact!
       const updatedProduct: Product = {
         ...existing,
         name: zipProd.name,
         sku: zipProd.sku || existing.sku,
-        barcode: zipProd.barcode || existing.barcode,
+        barcode: existing.barcode,
         price: zipProd.price ?? existing.price,
         cost: zipProd.cost ?? existing.cost,
         categoryId: zipProd.categoryId || existing.categoryId,
         description: zipProd.description || existing.description,
         image: imageBlob || existing.image,
         stock: existing.stock, // PRESERVE EXISTING LOCAL STOCK!
+        storeId: activeStoreId,
         updatedAt: new Date().toISOString(),
         syncStatus: 'synced',
       };
-      await saveProduct(updatedProduct, db);
+      productsToWrite.push(updatedProduct);
       productsUpdated++;
     } else {
-      // BRAND NEW PRODUCT: Add new product to Cashier's POS
+      let finalBarcode = (zipProd.barcode || '').trim();
+      if (!finalBarcode || usedBarcodes.has(finalBarcode.toLowerCase())) {
+        const base = finalBarcode || `IMP-${idx + 1}`;
+        let suffix = 1;
+        let candidate = finalBarcode ? `${base}-${suffix}` : `2000${String(idx + 1).padStart(8, '0')}`;
+        while (usedBarcodes.has(candidate.toLowerCase())) {
+          suffix++;
+          candidate = `${base}-${suffix}`;
+        }
+        finalBarcode = candidate;
+        barcodesAdjusted++;
+      }
+      usedBarcodes.add(finalBarcode.toLowerCase());
+
       const newProduct: Product = {
         ...zipProd,
-        stock: zipProd.stock ?? 0, // Opening stock for new item
+        barcode: finalBarcode,
+        stock: zipProd.stock ?? 0,
         image: imageBlob,
+        storeId: activeStoreId,
         createdAt: zipProd.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         syncStatus: 'synced',
       };
-      await saveProduct(newProduct, db);
+      productsToWrite.push(newProduct);
       productsAdded++;
     }
-  }
+  });
+
+  categoriesAdded = await putBatchToStore(db, 'categories', catsToWrite);
+  await putBatchToStore(db, 'products', productsToWrite);
 
   return {
     success: true,
-    message: `Products Transfer imported successfully! Added ${productsAdded} new products, updated ${productsUpdated} existing products, and restored ${imagesRestored} product images. Inventory stock levels were protected.`,
+    message: `Products Transfer imported successfully! Added ${productsAdded} new products, updated ${productsUpdated} existing products, and restored ${imagesRestored} product images into your active store account.`,
     summary: {
       productsAdded,
       productsUpdated,
@@ -1082,6 +1190,7 @@ export async function executeProductsOnlyImport(
       stockMovementsAdded: 0,
       customersAdded: 0,
       cashiersAdded: 0,
+      barcodesAdjusted,
       imagesRestored,
     },
   };
@@ -1089,12 +1198,17 @@ export async function executeProductsOnlyImport(
 
 /**
  * Execute Sales Transfer Import
- * Merges sales records from Cashier -> Admin without duplicating transactions
+ * Merges sales records from Cashier -> Admin without duplicating transactions,
+ * and assigns every imported record to activeStoreId so they appear in Sales & Reports.
  */
 export async function executeSalesTransferImport(
-  inspection: ZipInspection
+  inspection: ZipInspection,
+  targetStoreId?: string
 ): Promise<ImportExecutionResult> {
   const db = await openDB();
+  const currentSettings = await getSettings(targetStoreId, db);
+  const activeStoreId = targetStoreId || currentSettings.storeId || 'store-main';
+
   let transactionsAdded = 0;
   let transactionsSkipped = 0;
   let stockMovementsAdded = 0;
@@ -1104,58 +1218,56 @@ export async function executeSalesTransferImport(
   const zipStockMovements = inspection.parsedData.stockMovements || [];
   const zipCustomers = inspection.parsedData.customers || [];
 
-  // Merge Sales Transactions by unique ID
-  const localTxs = await getAllTransactions();
+  // Merge Sales Transactions by unique ID & assign activeStoreId
+  const localTxs = await getAllTransactions(db);
   const localTxIds = new Set(localTxs.map((t) => t.id));
+  const txsToWrite: Transaction[] = [];
 
-  for (const tx of zipTxs) {
-    if (tx && tx.id) {
-      if (!localTxIds.has(tx.id)) {
-        await new Promise<void>((resolve, reject) => {
-          const idbTx = db.transaction('transactions', 'readwrite');
-          const store = idbTx.objectStore('transactions');
-          const req = store.put({ ...tx, syncStatus: 'synced' });
-          req.onsuccess = () => resolve();
-          req.onerror = () => reject(req.error);
-        });
-        transactionsAdded++;
-      } else {
-        transactionsSkipped++;
-      }
+  zipTxs.forEach((rawTx, idx) => {
+    const tx = normalizeLegacyTransaction(rawTx, idx, activeStoreId);
+    if (!tx) return;
+    if (!localTxIds.has(tx.id)) {
+      txsToWrite.push({ ...tx, storeId: activeStoreId, syncStatus: 'synced' });
+      localTxIds.add(tx.id);
+    } else {
+      transactionsSkipped++;
     }
-  }
+  });
+  transactionsAdded = await putBatchToStore(db, 'transactions', txsToWrite);
 
-  // Merge Stock Movements by unique ID
+  // Merge Stock Movements by unique ID & assign activeStoreId
   const localSMs = await getAllStockMovements(db);
   const localSMIds = new Set(localSMs.map((s) => s.id));
+  const smsToWrite: StockMovement[] = [];
 
-  for (const sm of zipStockMovements) {
-    if (sm && sm.id && !localSMIds.has(sm.id)) {
-      await new Promise<void>((resolve, reject) => {
-        const idbTx = db.transaction('stock_movements', 'readwrite');
-        const store = idbTx.objectStore('stock_movements');
-        const req = store.put({ ...sm, syncStatus: 'synced' });
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-      });
-      stockMovementsAdded++;
+  zipStockMovements.forEach((rawSm, idx) => {
+    const sm = normalizeLegacyStockMovement(rawSm, idx, activeStoreId);
+    if (!sm) return;
+    if (!localSMIds.has(sm.id)) {
+      smsToWrite.push({ ...sm, storeId: activeStoreId, syncStatus: 'synced' });
+      localSMIds.add(sm.id);
     }
-  }
+  });
+  stockMovementsAdded = await putBatchToStore(db, 'stock_movements', smsToWrite);
 
-  // Merge Customers
-  const localCusts = await getAllCustomers();
+  // Merge Customers & assign activeStoreId
+  const localCusts = await getAllCustomers(db);
   const localCustIds = new Set(localCusts.map((c) => c.id));
+  const custsToWrite: Customer[] = [];
 
-  for (const cust of zipCustomers) {
-    if (cust && cust.id && !localCustIds.has(cust.id)) {
-      await saveCustomer(cust, db);
-      customersAdded++;
+  zipCustomers.forEach((rawCust, idx) => {
+    const cust = normalizeLegacyCustomer(rawCust, idx, activeStoreId);
+    if (!cust) return;
+    if (!localCustIds.has(cust.id)) {
+      custsToWrite.push({ ...cust, storeId: activeStoreId });
+      localCustIds.add(cust.id);
     }
-  }
+  });
+  customersAdded = await putBatchToStore(db, 'customers', custsToWrite);
 
   return {
     success: true,
-    message: `Sales Transfer imported successfully! Restored ${transactionsAdded} sales records (${transactionsSkipped} duplicates skipped) and ${stockMovementsAdded} stock movements.`,
+    message: `Sales Transfer imported successfully! Restored ${transactionsAdded} sales records (${transactionsSkipped} duplicates skipped) and ${stockMovementsAdded} stock movements into your active store account.`,
     summary: {
       productsAdded: 0,
       productsUpdated: 0,
@@ -1298,6 +1410,9 @@ export async function executeFullRestore(
       let imageValue: Blob | string | undefined = undefined;
       if (imagesMap.has(normalized.id)) {
         imageValue = imagesMap.get(normalized.id);
+        imagesRestored++;
+      } else if (typeof normalized.image === 'string' && imagesMap.has(normalized.image)) {
+        imageValue = imagesMap.get(normalized.image);
         imagesRestored++;
       } else if (typeof normalized.image === 'string' && normalized.image.startsWith('data:')) {
         try {
