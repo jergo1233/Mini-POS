@@ -6,7 +6,7 @@
  */
 
 const DB_NAME = 'MiniUniversalPOS';
-const DB_VERSION = 7;
+const DB_VERSION = 5;
 
 export interface StoreAccount {
   id: string; // e.g. 'store-main', 'store-1728320400000'
@@ -96,9 +96,6 @@ export interface Transaction {
   status?: 'completed' | 'refunded';
   syncStatus?: 'synced' | 'pending' | 'syncing';
   storeId?: string;
-  contentHash?: string;
-  qrExportedAt?: string;
-  importedFromQr?: boolean;
 }
 
 export interface Customer {
@@ -293,24 +290,6 @@ export function openDB(): Promise<IDBDatabase> {
         reqStore.createIndex('status', 'status', { unique: false });
         reqStore.createIndex('syncStatus', 'syncStatus', { unique: false });
         reqStore.createIndex('requestedAt', 'requestedAt', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('access_logs')) {
-        const logStore = db.createObjectStore('access_logs', { keyPath: 'log_id' });
-        logStore.createIndex('timestamp', 'timestamp', { unique: false });
-        logStore.createIndex('cashier_id', 'cashier_id', { unique: false });
-        logStore.createIndex('action', 'action', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('order_conflicts')) {
-        const conflictStore = db.createObjectStore('order_conflicts', { keyPath: 'id' });
-        conflictStore.createIndex('status', 'status', { unique: false });
-        conflictStore.createIndex('detectedAt', 'detectedAt', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains('qr_chunks_buffer')) {
-        const bufferStore = db.createObjectStore('qr_chunks_buffer', { keyPath: 'id' });
-        bufferStore.createIndex('batchId', 'batchId', { unique: false });
       }
     };
   });
@@ -618,21 +597,6 @@ export async function saveTransaction(transaction: Transaction): Promise<void> {
   });
 }
 
-export async function getTransaction(id: string, dbInstance?: IDBDatabase): Promise<Transaction | undefined> {
-  const db = dbInstance || (await openDB());
-  return new Promise((resolve, reject) => {
-    try {
-      const tx = db.transaction('transactions', 'readonly');
-      const store = tx.objectStore('transactions');
-      const request = store.get(id);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    } catch (e) {
-      resolve(undefined);
-    }
-  });
-}
-
 /**
  * Process a refund for a transaction.
  * 1. Mark transaction as refunded.
@@ -643,18 +607,15 @@ export async function processRefund(
   transactionId: string,
   user: string,
   role: 'admin' | 'cashier'
-): Promise<Transaction> {
+): Promise<void> {
   const db = await openDB();
   
-  // 1. Get the transaction directly by ID or via all transactions
-  let transaction = await getTransaction(transactionId, db);
-  if (!transaction) {
-    const txs = await getAllTransactions(db);
-    transaction = txs.find(t => t.id === transactionId);
-  }
+  // 1. Get the transaction
+  const txs = await getAllTransactions();
+  const transaction = txs.find(t => t.id === transactionId);
 
   if (!transaction) throw new Error('Transaction not found');
-  if (transaction.status === 'refunded') throw new Error('Transaction is already marked as refunded');
+  if (transaction.status === 'refunded') throw new Error('Transaction already refunded');
 
   // 2. Mark as refunded
   const updatedTx: Transaction = { 
@@ -672,54 +633,45 @@ export async function processRefund(
   });
 
   // 3. Return items to stock and log movements
-  if (Array.isArray(transaction.items)) {
-    for (const item of transaction.items) {
-      if (!item.productId) continue;
-      const product = await getProduct(item.productId, db);
-      if (product) {
-        const stockBefore = typeof product.stock === 'number' ? product.stock : 0;
-        const stockAfter = stockBefore + (Number(item.quantity) || 1);
-        
-        const updatedProduct: Product = {
-          ...product,
-          stock: stockAfter,
-          updatedAt: new Date().toISOString(),
-          syncStatus: 'pending'
-        };
-        await saveProduct(updatedProduct, db);
+  for (const item of transaction.items) {
+    const product = await getProduct(item.productId, db);
+    if (product) {
+      const stockBefore = product.stock;
+      const stockAfter = stockBefore + item.quantity;
+      
+      const updatedProduct: Product = {
+        ...product,
+        stock: stockAfter,
+        updatedAt: new Date().toISOString(),
+        syncStatus: 'pending'
+      };
+      await saveProduct(updatedProduct, db);
 
-        const movementId = `sm-refund-${transaction.id}-${item.productId}-${Math.random().toString(36).slice(2, 6)}`;
-        const movement: StockMovement = {
-          id: movementId,
-          productId: item.productId,
-          productName: item.name,
-          quantityChange: Number(item.quantity) || 1,
-          type: 'return',
-          user: user || 'Staff',
-          role: role || 'cashier',
-          timestamp: new Date().toISOString(),
-          syncStatus: 'pending',
-          referenceId: transaction.receiptNo,
-          stockBefore,
-          stockAfter,
-        };
-        
-        await new Promise<void>((resolve) => {
-          try {
-            const moveTx = db.transaction('stock_movements', 'readwrite');
-            const store = moveTx.objectStore('stock_movements');
-            const req = store.put(movement);
-            req.onsuccess = () => resolve();
-            req.onerror = () => resolve();
-          } catch {
-            resolve();
-          }
-        });
-      }
+      const movementId = `sm-refund-${transaction.id}-${item.productId}-${Math.random().toString(36).slice(2, 6)}`;
+      const movement: StockMovement = {
+        id: movementId,
+        productId: item.productId,
+        productName: item.name,
+        quantityChange: item.quantity,
+        type: 'return',
+        user,
+        role,
+        timestamp: new Date().toISOString(),
+        syncStatus: 'pending',
+        referenceId: transaction.receiptNo,
+        stockBefore,
+        stockAfter,
+      };
+      
+      await new Promise<void>((resolve, reject) => {
+        const moveTx = db.transaction('stock_movements', 'readwrite');
+        const store = moveTx.objectStore('stock_movements');
+        const req = store.put(movement);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
     }
   }
-
-  return updatedTx;
 }
 
 // --- Stock Movements ---
@@ -1491,150 +1443,5 @@ export async function createPreMergeSafetySnapshot(): Promise<boolean> {
   } catch (err) {
     console.warn('Safety snapshot creation warning:', err);
     return false;
-  }
-}
-
-// --- Access Logs & Audit Trail ---
-export type AccessLogAction = 'LOGIN' | 'LOGOUT' | 'VOID_ATTEMPT' | 'PRICE_OVERRIDE' | 'OPEN_DRAWER';
-
-export interface AccessLog {
-  log_id: string;
-  cashier_id: string;
-  role: 'admin' | 'cashier';
-  action: AccessLogAction;
-  device_id: string;
-  timestamp: string;
-  storeId?: string;
-}
-
-export interface OrderConflict {
-  id: string;
-  receiptNo: string;
-  existingOrder: any;
-  incomingOrder: any;
-  contentHashExisting: string;
-  contentHashIncoming: string;
-  detectedAt: string;
-  status: 'pending' | 'resolved' | 'ignored';
-  storeId?: string;
-}
-
-export async function saveAccessLog(log: AccessLog): Promise<void> {
-  try {
-    const db = await openDB();
-    if (!db.objectStoreNames.contains('access_logs')) return;
-    return new Promise((resolve) => {
-      const tx = db.transaction('access_logs', 'readwrite');
-      const store = tx.objectStore('access_logs');
-      store.put(log);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  } catch (e) {
-    console.debug('Save access log error:', e);
-  }
-}
-
-export async function getAllAccessLogs(): Promise<AccessLog[]> {
-  try {
-    const db = await openDB();
-    if (!db.objectStoreNames.contains('access_logs')) return [];
-    return new Promise((resolve) => {
-      const tx = db.transaction('access_logs', 'readonly');
-      const store = tx.objectStore('access_logs');
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const list = (req.result || []) as AccessLog[];
-        list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-        resolve(list);
-      };
-      req.onerror = () => resolve([]);
-    });
-  } catch (e) {
-    return [];
-  }
-}
-
-export async function saveOrderConflict(conflict: OrderConflict): Promise<void> {
-  try {
-    const db = await openDB();
-    if (!db.objectStoreNames.contains('order_conflicts')) return;
-    return new Promise((resolve) => {
-      const tx = db.transaction('order_conflicts', 'readwrite');
-      const store = tx.objectStore('order_conflicts');
-      store.put(conflict);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  } catch (e) {
-    console.debug('Save conflict error:', e);
-  }
-}
-
-export async function getAllOrderConflicts(): Promise<OrderConflict[]> {
-  try {
-    const db = await openDB();
-    if (!db.objectStoreNames.contains('order_conflicts')) return [];
-    return new Promise((resolve) => {
-      const tx = db.transaction('order_conflicts', 'readonly');
-      const store = tx.objectStore('order_conflicts');
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const list = (req.result || []) as OrderConflict[];
-        list.sort((a, b) => new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime());
-        resolve(list);
-      };
-      req.onerror = () => resolve([]);
-    });
-  } catch (e) {
-    return [];
-  }
-}
-
-export async function computeContentHash(order: any): Promise<string> {
-  try {
-    const canonical = JSON.stringify({
-      receiptNo: order.receiptNo,
-      date: order.date,
-      items: (order.items || []).map((i: any) => ({
-        productId: i.productId,
-        price: i.price,
-        quantity: i.quantity,
-        subtotal: i.subtotal,
-      })),
-      subtotal: order.subtotal,
-      discount: order.discount,
-      total: order.total,
-      payment: order.payment,
-      change: order.change,
-      cashier: order.cashier,
-    });
-    const encoder = new TextEncoder();
-    const data = encoder.encode(canonical);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-  } catch (e) {
-    // Fallback simple hash if crypto.subtle not available
-    return `hash-${order.receiptNo}-${order.total}`;
-  }
-}
-
-export function generateCollisionSafeReceiptId(storeId = 'STORE', deviceId = 'DEV', cashierId = 'CASH'): string {
-  const timestamp = Date.now();
-  const rand = Math.random().toString(36).slice(2, 6);
-  return `${storeId}-${deviceId}-${cashierId}-${timestamp}-${rand}`.toUpperCase();
-}
-
-export function getDeviceIdentifier(): string {
-  try {
-    let devId = localStorage.getItem('pos_device_id');
-    if (!devId) {
-      devId = 'DEV-' + Math.random().toString(36).slice(2, 8).toUpperCase();
-      localStorage.setItem('pos_device_id', devId);
-    }
-    return devId;
-  } catch (e) {
-    return 'DEV-DEFAULT';
   }
 }

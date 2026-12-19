@@ -423,11 +423,11 @@ export const POSView: React.FC<POSViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search products by name, SKU or barcode..."
-                className="w-full rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/90 pl-11 pr-12 py-3 text-sm sm:text-base font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-blue-500/10 transition-all shadow-xs"
+                className="w-full rounded-2xl border-2 border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/90 pl-11 pr-24 py-3 text-sm sm:text-base font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-blue-500/10 transition-all shadow-xs"
               />
-              {/* Right actions: Clear button */}
-              {searchQuery && (
-                <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center">
+              {/* Right actions: Clear button & Enter submit button */}
+              <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                {searchQuery && (
                   <button
                     type="button"
                     onClick={() => {
@@ -439,8 +439,15 @@ export const POSView: React.FC<POSViewProps> = ({
                   >
                     <X className="w-4 h-4" />
                   </button>
-                </div>
-              )}
+                )}
+                <button
+                  type="submit"
+                  className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm transition shadow-xs cursor-pointer flex items-center gap-1.5 active:scale-95"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>Search</span>
+                </button>
+              </div>
             </form>
 
             {/* Bottom Row: Action Controls (Camera Scanner, Print Barcodes, Grid/List Toggles) */}
